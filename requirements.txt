@@ -1,0 +1,5 @@
+Django>=5.2,<6
+django-ninja>=1.4,<2
+openai>=1.55,<2
+pypdf>=5.0,<6
+reportlab>=4.2,<5
