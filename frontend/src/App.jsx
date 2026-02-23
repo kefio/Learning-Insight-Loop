@@ -1,51 +1,41 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { api } from './lib/api'
 
 const AGENTS = [
-  { key: 'DocumentIngestionAgent', label: 'Ingestione Documenti', desc: 'Appiattimento livelli PDF ed estrazione marker grafia.', minProgress: 0 },
-  { key: 'AssessmentParserAgent', label: 'Parser Valutazione', desc: 'Parsing struttura valutazione ed estrazione domande.', minProgress: 20 },
-  { key: 'AnswerEvaluationAgent', label: 'Valutatore Ragionamento', desc: 'Analisi semantica di correttezza e tipo di ragionamento.', minProgress: 35 },
-  { key: 'MisconceptionDetectorAgent', label: 'Aggregatore Errori Concettuali', desc: 'Raggruppamento dei pattern ricorrenti e priorità degli errori.', minProgress: 50 },
-  { key: 'StudentClusteringAgent', label: 'Clustering Studenti', desc: 'Raggruppamento per profilo di ragionamento, non solo per correttezza.', minProgress: 68 },
-  { key: 'TeacherActionAgent', label: 'Piano Docente', desc: 'Suggerimenti didattici guidati dalla misconcezione principale.', minProgress: 82 },
-  { key: 'RecoveryGeneratorAgent', label: 'Generatore Recupero', desc: 'Redazione guida correttiva personalizzata.', minProgress: 92 },
-  { key: 'ReviewerAgent', label: 'Revisione Finale', desc: 'Controllo coerenza del report e della priorità didattica.', minProgress: 98 },
+  { key: 'DocumentIngestionAgent', label: 'Ingestione documenti', desc: 'Appiattisce i PDF ed estrae gli elementi utili all analisi.', minProgress: 0 },
+  { key: 'AssessmentParserAgent', label: 'Parser valutazione', desc: 'Ricostruisce struttura, domande e studenti dalla valutazione.', minProgress: 20 },
+  { key: 'AnswerEvaluationAgent', label: 'Valutatore ragionamento', desc: 'Legge correttezza e tipo di ragionamento delle risposte.', minProgress: 35 },
+  { key: 'MisconceptionDetectorAgent', label: 'Rilevatore errori', desc: 'Raggruppa i pattern ricorrenti e ordina gli errori concettuali.', minProgress: 50 },
+  { key: 'StudentClusteringAgent', label: 'Clustering studenti', desc: 'Organizza gli studenti per profilo di comprensione.', minProgress: 68 },
+  { key: 'TeacherActionAgent', label: 'Piano docente', desc: 'Deriva il prossimo intervento dal problema principale.', minProgress: 82 },
+  { key: 'RecoveryGeneratorAgent', label: 'Recupero guidato', desc: 'Genera una sequenza di recupero coerente con il cluster dominante.', minProgress: 92 },
+  { key: 'ReviewerAgent', label: 'Revisione finale', desc: 'Controlla coerenza tra diagnosi, gruppi e azioni.', minProgress: 98 },
 ]
 
-const agentStatusFromTrace = (trace, agent, currentAgent, overallStatus, progress) => {
-  // Se l'agente è nel trace con status failed
-  const entry = [...trace].reverse().find((item) => item.agent === agent.key)
-  if (entry?.status === 'failed') return 'failed'
-  if (entry?.status === 'completed') return 'done'
-  
-  // Se l'agente corrente è questo e lo status è running
-  if (currentAgent === agent.key && overallStatus === 'running') return 'running'
-  
-  // Se il run è completed, tutti gli agenti precedenti sono done
-  if (overallStatus === 'completed') {
-    if (entry) return 'done'
-    return 'pending'
-  }
-  
-  // Se l'agente è stato eseguito (ha un entry nel trace)
-  if (entry) return 'done'
-  
-  // Se c'è un agent corrente e questo è dopo quello corrente -> waiting
-  if (currentAgent && overallStatus === 'running') {
-    const agentIdx = AGENTS.findIndex(a => a.key === agent.key)
-    const currentIdx = AGENTS.findIndex(a => a.key === currentAgent)
-    if (agentIdx > currentIdx) return 'waiting'
-    if (agentIdx === currentIdx) return 'running'
-  }
-  
-  // Usa il progress per determinare lo stato
-  if (progress >= agent.minProgress && currentAgent === agent.key) return 'running'
-  if (progress > agent.minProgress) return 'done'
-  
-  return 'pending'
+const PROFILE_META = {
+  strong: {
+    label: 'Comprensione solida',
+    reasoning: 'Coerente e accurato',
+    color: 'var(--profile-green)',
+  },
+  superficial: {
+    label: 'Comprensione superficiale',
+    reasoning: 'Superficiale (senza spiegazione)',
+    color: 'var(--profile-blue)',
+  },
+  confused: {
+    label: 'Comprensione incerta',
+    reasoning: 'Frammentato / incerto',
+    color: 'var(--profile-yellow)',
+  },
+  misconception: {
+    label: 'Errore concettuale',
+    reasoning: 'Modello concettuale errato',
+    color: 'var(--profile-red)',
+  },
 }
 
-const severityLabel = (value) => ({ high: 'ALTA', medium: 'MEDIA', low: 'BASSA' }[value] || value || 'N/D')
+const PROFILE_ORDER = ['strong', 'superficial', 'confused', 'misconception']
 
 const emptyAssessment = {
   title: '',
@@ -57,13 +47,90 @@ const emptyAssessment = {
   answer_matrix: [],
 }
 
+const statusLabel = {
+  pending: 'In attesa',
+  running: 'In corso',
+  completed: 'Completata',
+  failed: 'Errore',
+}
+
+const statusIcon = {
+  pending: 'schedule',
+  running: 'progress_activity',
+  completed: 'check_circle',
+  failed: 'error',
+}
+
+const severityLabel = (value) => ({ high: 'ALTA', medium: 'MEDIA', low: 'BASSA' }[value] || 'N/D')
+
+const uniqueBy = (items, selector) => {
+  const seen = new Set()
+  return items.filter((item) => {
+    const key = selector(item)
+    if (!key || seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
+const humanizeCluster = (cluster) => cluster?.label || cluster?.description || cluster?.misconception || 'Errore concettuale'
+
+const clusterKey = (cluster) => cluster?.misconception || cluster?.label || cluster?.description || ''
+
+const clusterWeight = (cluster) => cluster?.frequency ?? cluster?.students?.length ?? 0
+
+const getAgentState = (trace, agent, currentAgent, overallStatus, progress) => {
+  const entry = [...trace].reverse().find((item) => item.agent === agent.key)
+  if (entry?.status === 'failed') return 'failed'
+  if (entry?.status === 'completed') return 'completed'
+  if (currentAgent === agent.key && overallStatus === 'running') return 'running'
+  if (overallStatus === 'completed') return entry ? 'completed' : 'pending'
+  if (entry) return 'completed'
+  if (currentAgent && overallStatus === 'running') {
+    const agentIdx = AGENTS.findIndex((item) => item.key === agent.key)
+    const currentIdx = AGENTS.findIndex((item) => item.key === currentAgent)
+    if (agentIdx > currentIdx) return 'pending'
+    if (agentIdx === currentIdx) return 'running'
+  }
+  if (progress >= agent.minProgress && currentAgent === agent.key) return 'running'
+  if (progress > agent.minProgress) return 'completed'
+  return 'pending'
+}
+
+const getAgentProgress = (agent, index, currentAgent, overallStatus, progress) => {
+  if (overallStatus === 'completed') return 100
+  if (overallStatus === 'failed') return 0
+
+  const nextAgent = AGENTS[index + 1]
+  const start = agent.minProgress
+  const end = nextAgent?.minProgress ?? 100
+  const range = Math.max(end - start, 1)
+
+  const agentIdx = AGENTS.findIndex((a) => a.key === agent.key)
+  const currentIdx = AGENTS.findIndex((a) => a.key === currentAgent)
+
+  if (currentAgent === agent.key && overallStatus === 'running') {
+    return Math.max(6, Math.min(99, Math.round(((progress - start) / range) * 100)))
+  }
+
+  if (agentIdx < currentIdx) return 100
+  if (progress >= end) return 100
+  if (progress > start) return Math.max(8, Math.min(100, Math.round(((progress - start) / range) * 100)))
+  return 0
+}
+
 export default function App() {
   const [run, setRun] = useState(null)
   const [loading, setLoading] = useState(false)
+  const [extracting, setExtracting] = useState(false)
+  const [extractionProgress, setExtractionProgress] = useState(0)
+  const [extractionStatus, setExtractionStatus] = useState('')
   const [error, setError] = useState('')
   const [assessmentDraft, setAssessmentDraft] = useState(JSON.stringify(emptyAssessment, null, 2))
   const [polling, setPolling] = useState(false)
-  const [tab, setTab] = useState('overview')
+  const [activeView, setActiveView] = useState('insights')
+  const [showUpload, setShowUpload] = useState(false)
+  const [showReview, setShowReview] = useState(false)
   const [form, setForm] = useState({
     subject: 'Matematica',
     class_name: '1A',
@@ -73,6 +140,9 @@ export default function App() {
 
   const trace = run?.trace || []
   const currentAgent = run?.current_agent || ''
+  const classSnapshot = run?.analysis?.class_snapshot || {}
+  const primaryMisconception = run?.analysis?.primary_misconception || run?.analysis?.misconception_clusters?.[0] || null
+  const sourceFilesCount = run?.source_files?.length || 0
 
   useEffect(() => {
     if (!polling || !run?.id) return undefined
@@ -80,7 +150,10 @@ export default function App() {
       try {
         const next = await api.getRun(run.id)
         setRun(next)
-        if (next.status === 'completed' || next.status === 'failed') {
+        if (next.status === 'completed') {
+          setPolling(false)
+          setActiveView('insights')
+        } else if (next.status === 'failed') {
           setPolling(false)
         }
       } catch (err) {
@@ -92,69 +165,141 @@ export default function App() {
   }, [polling, run?.id])
 
   useEffect(() => {
+    if (!extracting || !run?.id) return undefined
+    const timer = setInterval(async () => {
+      try {
+        const next = await api.getRun(run.id)
+        setExtractionProgress(next.progress || 0)
+        if (next.status === 'review_required' || next.status === 'ready') {
+          setExtracting(false)
+          setRun(next)
+          setAssessmentDraft(JSON.stringify(next.assessment || emptyAssessment, null, 2))
+          setShowUpload(false)
+          setShowReview(true)
+        } else if (next.status === 'failed') {
+          setExtracting(false)
+          setError(next.errors?.[0] || 'Elaborazione PDF fallita')
+        } else if (next.current_agent === 'DocumentIngestionAgent') {
+          const totalFiles = next.source_files?.length || 1
+          const estimatedProgress = Math.max(0, next.progress - 5)
+          const range = 15
+          const currentFile = Math.min(totalFiles, Math.max(1, Math.ceil((estimatedProgress / range) * totalFiles)))
+          setExtractionStatus(`Elaborazione studente ${currentFile} di ${totalFiles}...`)
+        }
+      } catch (err) {
+        setError(err.message)
+        setExtracting(false)
+      }
+    }, 800)
+    return () => clearInterval(timer)
+  }, [extracting, run?.id])
+
+  useEffect(() => {
     if (run?.assessment) {
       setAssessmentDraft(JSON.stringify(run.assessment, null, 2))
     }
   }, [run?.assessment])
 
-  const classSnapshot = run?.analysis?.class_snapshot || {}
-  const primaryMisconception = run?.analysis?.primary_misconception || run?.analysis?.misconception_clusters?.[0] || null
+  const totalStudents = run?.assessment?.students?.length || run?.analysis?.student_understanding_scores?.length || 0
+
+  const profileDistribution = useMemo(() => {
+    const snapshot = run?.analysis?.class_snapshot || {}
+    return [
+      { key: 'strong', label: 'Comprensione solida', value: snapshot.strong_understanding ?? 0, color: 'var(--profile-green)' },
+      { key: 'superficial', label: 'Comprensione superficiale', value: snapshot.superficial_understanding ?? 0, color: 'var(--profile-blue)' },
+      { key: 'confused', label: 'Comprensione incerta', value: snapshot.confused ?? 0, color: 'var(--profile-yellow)' },
+      { key: 'misconception', label: 'Errore concettuale', value: snapshot.misconception ?? 0, color: 'var(--profile-red)' },
+    ]
+  }, [run?.analysis?.class_snapshot])
+
+  const primaryCoverage = totalStudents && primaryMisconception?.students?.length
+    ? Math.round((primaryMisconception.students.length / totalStudents) * 100)
+    : 0
+
+  const classScoreLevel = (() => {
+    const s = run?.analysis?.class_understanding_score
+    if (s === undefined || s === null) return 'neutral'
+    if (s >= 80) return 'success'
+    if (s >= 60) return 'caution'
+    if (s >= 40) return 'warning'
+    return 'danger'
+  })()
+
+  const misconceptionBars = useMemo(() => {
+    const items = []
+    const seen = new Set()
+
+    const addCluster = (cluster, isPrimary = false) => {
+      if (!cluster) return
+      const key = clusterKey(cluster)
+      if (!key || seen.has(key)) return
+      seen.add(key)
+      items.push({
+        key: key || (isPrimary ? 'primary' : `cluster-${items.length}`),
+        label: humanizeCluster(cluster),
+        value: clusterWeight(cluster),
+        severity: cluster.severity,
+        students: cluster.students || [],
+        description: cluster.description || '',
+      })
+    }
+
+    addCluster(primaryMisconception, true)
+    ;(run?.analysis?.misconception_clusters || []).forEach((cluster) => addCluster(cluster))
+
+    const ordered = items.sort((a, b) => b.value - a.value)
+    const top = ordered.slice(0, 4)
+    const total = top.reduce((sum, item) => sum + item.value, 0) || 1
+    return top.map((item) => ({
+      ...item,
+      percent: Math.round((item.value / total) * 100),
+    }))
+  }, [primaryMisconception, run?.analysis?.misconception_clusters])
+
+  const studentRows = useMemo(() => {
+    const source = run?.analysis?.student_understanding_scores || []
+    const rows = uniqueBy(source, (item) => item.student_name || item.name)
+      .map((item) => {
+        const profileKey = PROFILE_ORDER.includes(item.group) ? item.group : (PROFILE_ORDER.includes(item.reasoning_profile) ? item.reasoning_profile : 'confused')
+        const meta = PROFILE_META[profileKey] || PROFILE_META.confused
+        return {
+          name: item.student_name || item.name || 'Studente',
+          profileKey,
+          profileLabel: meta.label,
+          reasoning: meta.reasoning,
+          score: item.understanding_score,
+        }
+      })
+      .sort((a, b) => {
+        const aIdx = PROFILE_ORDER.indexOf(a.profileKey)
+        const bIdx = PROFILE_ORDER.indexOf(b.profileKey)
+        if (aIdx !== bIdx) return aIdx - bIdx
+        return a.name.localeCompare(b.name, 'it')
+      })
+
+    return rows
+  }, [run?.analysis?.student_understanding_scores])
+
+  const teacherActionPlan = useMemo(() => run?.analysis?.teacher_action_plan || [], [run?.analysis?.teacher_action_plan])
+
+  const openUploadModal = () => setShowUpload(true)
 
   const startSample = async () => {
     setLoading(true)
     setError('')
     try {
       const created = await api.sampleRun()
-      const state = await api.getRun(created.run_id)
-      setRun(state)
-      setAssessmentDraft(JSON.stringify(state.assessment || emptyAssessment, null, 2))
+      setRun({ id: created.run_id, status: created.status, current_agent: created.current_agent, progress: created.progress })
+      setExtractionProgress(created.progress)
+      setExtractionStatus('Elaborazione file sample...')
+      setExtracting(true)
       setShowUpload(false)
-      setShowReview(true)
     } catch (err) {
       setError(err.message)
     } finally {
       setLoading(false)
     }
   }
-
-  const confirmExtraction = async () => {
-    setLoading(true)
-    setError('')
-    try {
-      const parsed = JSON.parse(assessmentDraft)
-      const updated = await api.reviewExtraction(run.id, parsed)
-      const started = await api.analyzeRun(run.id)
-      setRun({ ...updated, ...started })
-      setActiveView('workflows')
-      setPolling(true)
-      setTab('dashboard')
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const launchAnalysis = async () => {
-    if (!run?.id) return
-    setLoading(true)
-    setError('')
-    try {
-      const started = await api.analyzeRun(run.id)
-      setRun((current) => ({ ...current, ...started, status: started.status }))
-      setActiveView('workflows')
-      setPolling(true)
-      setTab('dashboard')
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const [showUpload, setShowUpload] = useState(false)
-  const [showReview, setShowReview] = useState(false)
-  const [activeView, setActiveView] = useState('workflows')
 
   const handleUpload = async (e) => {
     e.preventDefault()
@@ -168,11 +313,11 @@ export default function App() {
       formData.append('learning_objective', form.learning_objective)
       files.forEach((item) => formData.append('pdf_files', item))
       const created = await api.createRun(formData)
-      const state = await api.getRun(created.run_id)
-      setRun(state)
-      setAssessmentDraft(JSON.stringify(state.assessment || emptyAssessment, null, 2))
+      setRun({ id: created.run_id, status: created.status, current_agent: created.current_agent, progress: created.progress })
+      setExtractionProgress(created.progress)
+      setExtractionStatus('Avvio elaborazione...')
+      setExtracting(true)
       setShowUpload(false)
-      setShowReview(true)
     } catch (err) {
       setError(err.message)
     } finally {
@@ -181,6 +326,7 @@ export default function App() {
   }
 
   const handleConfirmExtraction = async () => {
+    if (!run?.id) return
     setLoading(true)
     setError('')
     try {
@@ -188,7 +334,7 @@ export default function App() {
       await api.reviewExtraction(run.id, parsed)
       const started = await api.analyzeRun(run.id)
       setRun((current) => ({ ...current, ...started, status: started.status }))
-      setActiveView('workflows')
+setActiveView('workflows')
       setPolling(true)
       setShowReview(false)
     } catch (err) {
@@ -210,544 +356,609 @@ export default function App() {
     URL.revokeObjectURL(url)
   }
 
-  const openUploadModal = () => setShowUpload(true)
+  const topCardText = primaryMisconception
+    ? (primaryMisconception.description || primaryMisconception.label || 'Nessuna misconcezione dominante')
+    : 'Nessuna misconcezione dominante'
 
   return (
-    <div className="app-container">
+    <div className="app-shell">
       <aside className="sidebar">
         <div className="sidebar-brand">
-          <div className="sidebar-icon">
-            <span className="material-symbols-outlined">architecture</span>
+          <div className="brand-mark">
+            <span className="material-symbols-outlined">psychology_alt</span>
           </div>
           <div>
-            <h1 className="brand-title">Architect Toolset</h1>
-            <p className="brand-subtitle">Motore IA per l'Istruzione</p>
+            <div className="brand-title">Learning Insight Loop</div>
+            <div className="brand-subtitle">Motore diagnostico per docenti</div>
           </div>
         </div>
 
         <nav className="sidebar-nav">
-          <a className={`nav-item ${activeView === 'dashboard' ? 'active' : ''}`} href="#" onClick={() => setActiveView('dashboard')}>
+          <button className={`nav-item ${activeView === 'dashboard' ? 'active' : ''}`} type="button" onClick={() => setActiveView('dashboard')}>
             <span className="material-symbols-outlined">dashboard</span>
             <span>Dashboard</span>
-          </a>
-          <a className={`nav-item ${activeView === 'uploads' ? 'active' : ''}`} href="#" onClick={openUploadModal}>
-            <span className="material-symbols-outlined">cloud_upload</span>
+          </button>
+          <button className={`nav-item ${activeView === 'uploads' ? 'active' : ''}`} type="button" onClick={openUploadModal}>
+            <span className="material-symbols-outlined">upload_file</span>
             <span>Caricamenti</span>
-          </a>
-          <a className={`nav-item ${activeView === 'workflows' ? 'active' : ''}`} href="#" onClick={() => setActiveView('workflows')}>
+          </button>
+          <button className={`nav-item ${activeView === 'workflows' ? 'active' : ''}`} type="button" onClick={() => setActiveView('workflows')}>
             <span className="material-symbols-outlined">hub</span>
-            <span>Workflow Agenti</span>
-          </a>
-          <a className={`nav-item ${activeView === 'insights' ? 'active' : ''}`} href="#" onClick={() => setActiveView('insights')}>
+            <span>Workflow agenti</span>
+          </button>
+          <button className={`nav-item ${activeView === 'insights' ? 'active' : ''}`} type="button" onClick={() => setActiveView('insights')}>
             <span className="material-symbols-outlined">analytics</span>
             <span>Insight</span>
-          </a>
+          </button>
         </nav>
 
-        <div className="sidebar-bottom">
-          {run?.source_files?.[0] && (
-            <div className="current-file-card">
-              <div className="current-file-header">
+        <div className="sidebar-footer">
+          {run?.source_files?.[0] ? (
+            <div className="file-card">
+              <div className="file-card-top">
                 <span className="material-symbols-outlined">description</span>
-                <span className="current-file-name">{run.source_files[0]}</span>
+                <span className="file-card-name">{run.source_files[0]}</span>
               </div>
-              {run?.status === 'running' || run?.status === 'pending' ? (
-                <button className="analyzing-btn" disabled>
-                  <span className="material-symbols-outlined spin">progress_activity</span>
-                  {run?.status === 'running' ? 'Analisi in corso...' : 'In attesa'}
-                </button>
-              ) : run?.assessment && !run?.review?.final_report ? (
-                <button className="analyzing-btn" onClick={() => setShowReview(true)}>
-                  <span className="material-symbols-outlined">edit_note</span>
-                  Conferma & Esegue
-                </button>
-              ) : run?.review?.final_report ? (
-                <button className="analyzing-btn completed">
-                  <span className="material-symbols-outlined filled">check_circle</span>
-                  Analisi Completa
-                </button>
-              ) : null}
+              <div className="file-card-state">
+                <span className="state-pill">{run?.status === 'completed' ? 'Analisi completa' : run?.status === 'running' ? 'Analisi in corso' : 'In attesa'}</span>
+              </div>
             </div>
-          )}
-          {run?.assessment && !run?.review?.final_report && (
-            <div className="sidebar-actions">
-              <button className="sidebar-action-btn" onClick={() => setShowReview(true)} disabled={loading}>
-                Rivedi Estrazione
+          ) : null}
+
+          <div className="sidebar-actions">
+            {run?.review?.final_report ? (
+              <button className="sidebar-action primary" type="button" onClick={exportMarkdown}>
+                Esporta report
               </button>
-              <button className="sidebar-action-btn primary" onClick={handleConfirmExtraction} disabled={loading}>
-                {loading ? 'Esecuzione...' : 'Esegui Analisi'}
+            ) : run?.assessment ? (
+              <>
+                <button className="sidebar-action" type="button" onClick={() => setShowReview(true)} disabled={loading}>
+                  Rivedi estrazione
+                </button>
+                <button className="sidebar-action primary" type="button" onClick={handleConfirmExtraction} disabled={loading}>
+                  {loading ? 'Esecuzione...' : 'Avvia analisi'}
+                </button>
+              </>
+            ) : (
+              <button className="sidebar-action primary" type="button" onClick={openUploadModal}>
+                Nuova analisi
               </button>
-            </div>
-          )}
-          {run?.review?.final_report && (
-            <div className="sidebar-actions">
-              <button className="sidebar-action-btn" onClick={exportMarkdown}>
-                Esporta Report
-              </button>
-            </div>
-          )}
-          <a className="nav-item" href="#">
-            <span className="material-symbols-outlined">settings</span>
-            <span>Impostazioni</span>
-          </a>
-          <a className="nav-item" href="#">
-            <span className="material-symbols-outlined">contact_support</span>
-            <span>Supporto</span>
-          </a>
+            )}
+          </div>
+
+          <button className="nav-item subtle" type="button" onClick={openUploadModal}>
+            <span className="material-symbols-outlined">add_circle</span>
+            <span>Nuova analisi</span>
+          </button>
         </div>
       </aside>
 
-      <header className="topbar">
-        <div className="topbar-left">
-          <span className="topbar-title">Ciclo Feedback Aula</span>
-          <div className="topbar-divider" />
-          <div className="search-box">
-            <span className="material-symbols-outlined">search</span>
-            <input placeholder="Cerca insight..." type="text" />
+      <div className="content-shell">
+        <header className="topbar">
+          <div>
+            <div className="eyebrow">Insights Dashboard</div>
+            <h1>Approfondimenti</h1>
+            <p className="topbar-subtitle">{run?.assessment?.title || 'Diagnosi didattica della classe'}</p>
           </div>
-        </div>
-        <div className="topbar-right">
-          <div className="topbar-actions">
-            <button className="icon-btn">
-              <span className="material-symbols-outlined">notifications</span>
-              <span className="notification-dot" />
-            </button>
-            <button className="icon-btn">
-              <span className="material-symbols-outlined">help</span>
-            </button>
+          <div className="topbar-meta">
+            <span className={`status-pill ${run?.status || 'pending'}`}>
+              <span className="material-symbols-outlined">{statusIcon[run?.status] || 'schedule'}</span>
+              {statusLabel[run?.status] || 'In attesa'}
+            </span>
+            {run?.assessment?.subject ? <span className="meta-chip">{run.assessment.subject} · {run.assessment.class_name}</span> : null}
           </div>
-          <button className="new-analysis-btn" onClick={openUploadModal}>Nuova Analisi</button>
-          <div className="user-avatar">
-            <img src="https://lh3.googleusercontent.com/aida-public/AB6AXuB8LyEmUTknK4n4KmOZN2e0Jn6iCpZhEs9Hwr_XiPsHTjV-Ywe24CxXmay-5IvTC7RxBg0R0bx99_dAeO7oQh8R6bxXLsCTo7Z0pS6Txg0nybHx4yznx309FVkwM9-45KPdWNGG7dClMSRwuxn6RVIMyHedKkpvn6YZrPyL4WdXs934SRvAIUB_JhcWVJ1VOV0vHfTrMwfVUuWedD-CJKD_iCqkuj51sJ1cjKn6Y1zMmR4XgM7dzauXp1GOYaWznDiiZjZwQcwpS1p5" alt="User" />
-          </div>
-        </div>
-      </header>
+        </header>
 
-      {error ? <div className="error-banner">{error}</div> : null}
+        {error ? <div className="error-banner">{error}</div> : null}
 
-      <main className="main-content">
-        {activeView === 'workflows' && (
-          <>
-            <div className="content-left">
-              <div className="section-header">
-                <h2>Workflow Multi-Agente</h2>
-                <p>Agenti intelligenti collaborano in tempo reale per decodificare gli errori concettuali degli studenti e ottimizzare i cicli di feedback.</p>
-              </div>
-              <div className="agent-list">
-                {AGENTS.map((agent, index) => {
-                  const state = run ? agentStatusFromTrace(trace, agent, currentAgent, run.status, run.progress || 0) : 'pending'
-                  return (
-                    <div key={agent.key} className={`agent-card ${state}`}>
-                      <div className="agent-icon">
-                        {state === 'done' ? (
-                          <span className="material-symbols-outlined filled">check_circle</span>
-                        ) : state === 'running' ? (
-                          <span className="material-symbols-outlined spin">settings_slow_motion</span>
-                        ) : state === 'failed' ? (
-                          <span className="material-symbols-outlined">error</span>
-                        ) : (
-                          <span className="material-symbols-outlined">hourglass_empty</span>
-                        )}
-                      </div>
-                      <div className="agent-info">
-                        <div className="agent-header">
-                          <span className="agent-label">Agente {String(index + 1).padStart(2, '0')}</span>
-                          <span className={`agent-status ${state}`}>
-                            {state === 'done' ? 'COMPLETATO' : state === 'running' ? 'IN CORSO' : state === 'failed' ? 'FALLITO' : 'IN ATTESA'}
-                          </span>
-                        </div>
-                        <h3>{agent.label}</h3>
-                        <p>{agent.desc}</p>
-                      </div>
-                      {state === 'running' && <div className="agent-connector" />}
+        <main className="main-content">
+          {activeView === 'insights' ? (
+            <section className="insights-page">
+              <div className="top-metrics">
+                <article className="metric-card highlight understanding">
+                  <div className="metric-head">
+                    <div className={`metric-icon ${classScoreLevel}`}>
+                      <span className="material-symbols-outlined">school</span>
                     </div>
+                    <span className="metric-kicker">Livello di comprensione della classe</span>
+                  </div>
+                  <div className="class-score">
+                    <div className="class-score-value">
+                      {run?.analysis?.class_understanding_score ?? '--'}
+                      <span className="class-score-unit">%</span>
+                    </div>
+                    <div className="class-score-label">{run?.analysis?.class_understanding_label || 'N/D'}</div>
+                    {(run?.analysis?.class_understanding_score ?? 100) < 60 ? (
+                      <p className="class-score-hint">
+                        {topCardText && topCardText !== 'Nessuna misconcezione dominante'
+                          ? `Penalizzato da: ${topCardText}`
+                          : 'Comprensione da rafforzare con interventi mirati'}
+                      </p>
+                    ) : null}
+                  </div>
+                </article>
+
+                <article className="metric-card">
+                  <div className="metric-head">
+                    <div className="metric-icon danger">
+                      <span className="material-symbols-outlined">target</span>
+                    </div>
+                    <span className="metric-kicker">Ostacolo principale</span>
+                  </div>
+                  <h2>{topCardText}</h2>
+                  {primaryCoverage ? <p>Coinvolge {primaryCoverage}% degli studenti</p> : <p>Coinvolge gli studenti del cluster dominante</p>}
+                </article>
+              </div>
+
+              <div className="chart-grid">
+                <article className="panel-card distribution-card">
+                  <div className="panel-header">
+                    <div>
+                      <div className="panel-kicker">Distribuzione profili</div>
+                      <h3>Comprensione della classe</h3>
+                    </div>
+                  </div>
+                  <div className="distribution-layout">
+                    <div className="donut-wrap">
+                      <div
+                        className="donut"
+                        style={{
+                          background: profileDistribution.some((item) => item.value > 0)
+                            ? `conic-gradient(${profileDistribution
+                                .map((item, index) => {
+                                  const previous = profileDistribution.slice(0, index).reduce((sum, current) => sum + current.value, 0)
+                                  const total = profileDistribution.reduce((sum, current) => sum + current.value, 0) || 1
+                                  const start = (previous / total) * 360
+                                  const end = ((previous + item.value) / total) * 360
+                                  return `${item.color} ${start}deg ${end}deg`
+                                })
+                                .join(', ')})`
+                            : 'conic-gradient(#e5e7eb 0deg 360deg)',
+                        }}
+                      >
+                        <div className="donut-hole">
+                          <span>Class</span>
+                          <strong>{totalStudents || 0}</strong>
+                          <small>studenti</small>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="legend-list">
+                      {profileDistribution.map((item) => (
+                        <div key={item.key} className="legend-item">
+                          <span className="legend-swatch" style={{ background: item.color }} />
+                          <div>
+                            <strong>{item.label}</strong>
+                            <span>{item.value}%</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </article>
+
+                <article className="panel-card errors-card">
+                  <div className="panel-header">
+                    <div>
+                      <div className="panel-kicker">Principali errori concettuali</div>
+                      <h3>Ordine per impatto</h3>
+                    </div>
+                  </div>
+
+                  <div className="error-bars">
+                    {misconceptionBars.length ? misconceptionBars.map((item) => (
+                      <div key={item.key} className="error-row">
+                        <div className="error-row-top">
+                          <span className="error-label">{item.label}</span>
+                          <span className="error-value">{item.percent}%</span>
+                        </div>
+                        <div className="bar-track">
+                          <div className="bar-fill" style={{ width: `${Math.max(item.percent, 8)}%` }} />
+                        </div>
+                      </div>
+                    )) : (
+                      <div className="empty-state compact">
+                        <span className="material-symbols-outlined">bar_chart</span>
+                        <p>Nessun errore concettuale disponibile</p>
+                      </div>
+                    )}
+                  </div>
+                </article>
+              </div>
+
+              <div className="plan-section">
+                <div className="section-heading">
+                  <div>
+                    <div className="panel-kicker">Piano docente</div>
+                    <h3>Interventi pronti per l'aula</h3>
+                  </div>
+                </div>
+
+                <div className="playbook-grid">
+                  {teacherActionPlan.slice(0, 2).map((action, index) => (
+                    <article key={`${action.title}-${index}`} className="playbook-card">
+                      {action.is_short_follow_up ? (
+                        <>
+                          <div className="playbook-head">
+                            <div className="playbook-badge">Follow-up</div>
+                            {action.duration_minutes ? <span className="duration-pill">{action.duration_minutes} min</span> : null}
+                          </div>
+                          <h4>{action.title}</h4>
+                          {action.objective ? <p className="playbook-objective">{action.objective}</p> : null}
+                          {action.teacher_prompt?.[0] ? <p className="playbook-objective">Prompt: {action.teacher_prompt[0]}</p> : null}
+                          {action.fast_exit_check?.[0] ? <p className="playbook-objective">Verifica: {action.fast_exit_check[0]}</p> : null}
+                          {action.domani_in_classe ? <p className="playbook-objective">Domani in classe: {action.domani_in_classe}</p> : null}
+                        </>
+                      ) : (
+                        <>
+                      <div className="playbook-head">
+                        <div className="playbook-badge">Intervento {index + 1}</div>
+                        {action.duration_minutes ? <span className="duration-pill">{action.duration_minutes} min</span> : null}
+                      </div>
+
+                      <h4>{action.title}</h4>
+                      {action.priority ? <p className="playbook-objective">Priorità: {action.priority}</p> : null}
+                      {action.error_type ? <p className="playbook-objective">Tipo di errore: {action.error_type}</p> : null}
+                      {action.content_misconception_summary ? <p className="playbook-objective">Misconcezione di contenuto: {action.content_misconception_summary}</p> : null}
+                      {action.objective ? <p className="playbook-objective">{action.objective}</p> : null}
+                      {action.perche_succede_questo_errore ? <p className="playbook-objective">Perché succede questo errore: {action.perche_succede_questo_errore}</p> : null}
+                      {action.why_this_helps ? <p className="playbook-objective">Perché aiuta: {action.why_this_helps}</p> : null}
+                      {action.ready_to_use_example ? <p className="playbook-objective">Esempio concreto: {action.ready_to_use_example}</p> : null}
+                      {action.concrete_example ? <p className="playbook-objective">Esempio del dataset: {action.concrete_example}</p> : null}
+
+                      {action.board_text && action.board_text.length > 0 ? (
+                        <div className="playbook-observe">
+                          <span className="observe-label">Lavagna</span>
+                          <ul>
+                            {action.board_text.map((line, bi) => <li key={bi}>{line}</li>)}
+                          </ul>
+                        </div>
+                      ) : null}
+
+                      {action.expected_student_say && action.expected_student_say.length > 0 ? (
+                        <div className="playbook-observe">
+                          <span className="observe-label">Cosa diranno gli studenti</span>
+                          <ul>
+                            {action.expected_student_say.map((line, ei) => <li key={ei}>{line}</li>)}
+                          </ul>
+                        </div>
+                      ) : null}
+
+                      {action.teacher_reaction_steps && action.teacher_reaction_steps.length > 0 ? (
+                        <div className="playbook-observe">
+                          <span className="observe-label">Reazione docente</span>
+                          <ul>
+                            {action.teacher_reaction_steps.map((line, ti) => <li key={ti}>{line}</li>)}
+                          </ul>
+                        </div>
+                      ) : null}
+
+                      {action.steps && action.steps.length > 0 ? (
+                        <div className="playbook-steps">
+                          <div className="steps-label">Passi in aula</div>
+                          <ol className="steps-list">
+                            {action.steps.map((step, si) => (
+                              <li key={si}>
+                                <span className="step-instruction">{step.instruction}</span>
+                                {step.prompt ? (
+                                  <div className="step-prompt">
+                                    <span className="prompt-icon">💬</span> {step.prompt}
+                                  </div>
+                                ) : null}
+                              </li>
+                            ))}
+                          </ol>
+                        </div>
+                      ) : null}
+
+                      {action.key_question ? (
+                        <div className="playbook-key-question">
+                          <span className="key-q-label">Domanda chiave</span>
+                          <p>{action.key_question}</p>
+                        </div>
+                      ) : null}
+
+                      {action.what_to_observe && action.what_to_observe.length > 0 ? (
+                        <div className="playbook-observe">
+                          <span className="observe-label">Cosa osservare</span>
+                          <ul>
+                            {action.what_to_observe.map((item, oi) => (
+                              <li key={oi}>{item}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : null}
+
+                      {action.typical_error_to_correct ? (
+                        <div className="playbook-error">
+                          <span className="error-label">Errore da correggere</span>
+                          <p>{action.typical_error_to_correct}</p>
+                        </div>
+                      ) : null}
+
+                      {action.fast_exit_check && action.fast_exit_check.length > 0 ? (
+                        <div className="playbook-observe">
+                          <span className="observe-label">Verifica lampo</span>
+                          <ul>
+                            {action.fast_exit_check.map((item, fi) => (
+                              <li key={fi}>{item}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : null}
+
+                      {action.teacher_prompt && action.teacher_prompt.length > 0 ? (
+                        <div className="playbook-observe">
+                          <span className="observe-label">Prompt del docente</span>
+                          <ul>
+                            {action.teacher_prompt.map((item, pi) => (
+                              <li key={pi}>{item}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : null}
+
+                      {action.simulazione_in_aula ? (
+                        <div className="playbook-observe">
+                          <span className="observe-label">Simulazione in aula</span>
+                          <div className="simulation-block">
+                            {action.simulazione_in_aula.teacher_action?.length ? (
+                              <div>
+                                <strong>Azione docente</strong>
+                                <ul>{action.simulazione_in_aula.teacher_action.map((line, si) => <li key={si}>{line}</li>)}</ul>
+                              </div>
+                            ) : null}
+                            {action.simulazione_in_aula.expected_student_mistakes?.length ? (
+                              <div>
+                                <strong>Errori attesi</strong>
+                                <ul>{action.simulazione_in_aula.expected_student_mistakes.map((line, ei) => <li key={ei}>{line}</li>)}</ul>
+                              </div>
+                            ) : null}
+                            {action.simulazione_in_aula.correction_flow?.length ? (
+                              <div>
+                                <strong>Flusso di correzione</strong>
+                                <ul>{action.simulazione_in_aula.correction_flow.map((line, ci) => <li key={ci}>{line}</li>)}</ul>
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {action.perche_succede_questo_errore ? (
+                        <div className="playbook-observe">
+                          <span className="observe-label">Perché succede questo errore</span>
+                          <p>{action.perche_succede_questo_errore}</p>
+                        </div>
+                      ) : null}
+
+                      {action.domani_in_classe ? (
+                        <div className="playbook-observe">
+                          <span className="observe-label">Domani in classe</span>
+                          <p>{action.domani_in_classe}</p>
+                        </div>
+                      ) : null}
+
+                      {action.target_students && action.target_students.length > 0 ? (
+                        <div className="playbook-target">
+                          <span className="target-label">Studenti target</span>
+                          <p>{action.target_students.join(", ")}</p>
+                        </div>
+                      ) : null}
+                        </>
+                      )}
+                    </article>
+                  ))}
+                </div>
+              </div>
+
+              <article className="panel-card table-card">
+                <div className="panel-header table-header">
+                  <div>
+                    <div className="panel-kicker">Studenti</div>
+                    <h3>Profili di comprensione e ragionamento</h3>
+                  </div>
+                </div>
+
+                <div className="student-table-wrap">
+                  <table className="student-table">
+                    <thead>
+                      <tr>
+                        <th>Studente</th>
+                        <th>Profilo</th>
+                        <th>Ragionamento</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {studentRows.length ? studentRows.map((row) => (
+                        <tr key={row.name}>
+                          <td>{row.name}</td>
+                          <td>
+                            <span className={`profile-badge ${row.profileKey}`}>{row.profileLabel}</span>
+                          </td>
+                          <td>{row.reasoning}</td>
+                        </tr>
+                      )) : (
+                        <tr>
+                          <td colSpan="3">
+                            <div className="empty-state table-empty">
+                              <span className="material-symbols-outlined">person_search</span>
+                              <p>Nessuno studente disponibile</p>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </article>
+            </section>
+          ) : null}
+
+          {activeView === 'workflows' ? (
+            <section className="legacy-view">
+              <div className="section-heading">
+                <div>
+                  <div className="panel-kicker">Workflow agenti</div>
+                  <h3>Stato della pipeline diagnostica</h3>
+                </div>
+              </div>
+              <div className="workflow-grid">
+                {AGENTS.map((agent, index) => {
+                  const state = run ? getAgentState(trace, agent, currentAgent, run.status, run.progress || 0) : 'pending'
+                  const progressValue = run ? getAgentProgress(agent, index, currentAgent, run.status, run.progress || 0) : 0
+                  return (
+                    <article key={agent.key} className={`agent-card ${state}`}>
+                      <div className="agent-icon-wrap">
+                        <span className={`material-symbols-outlined ${state === 'running' ? 'spin' : 'filled'}`}>{state === 'completed' ? 'check_circle' : statusIcon[state]}</span>
+                      </div>
+                      <div className="agent-copy">
+                        <div className="agent-topline">
+                          <span>Agente</span>
+                          <strong>{statusLabel[state]}</strong>
+                        </div>
+                        <h4>{agent.label}</h4>
+                        <p>{agent.desc}</p>
+                        <div className="agent-progress">
+                          <div className="agent-progress-meta">
+                            <span>Avanzamento</span>
+                            <strong>{state === 'pending' ? '0%' : `${progressValue}%`}</strong>
+                          </div>
+                          <div className="agent-progress-track">
+                            <div className={`agent-progress-fill ${state}`} style={{ width: `${progressValue}%` }} />
+                          </div>
+                        </div>
+                      </div>
+                    </article>
                   )
                 })}
               </div>
-            </div>
-            <div className="content-right">
-              <div className="snapshot-card">
-                <div className="snapshot-header">
-                  <h3>Snapshot Classe</h3>
-                  <p>{run?.status === 'completed' ? 'Analisi Completa' : run?.status === 'running' ? 'Analisi in corso...' : 'Aggiornamenti live dall\'analisi'}</p>
-                </div>
-                <div className="stats-grid">
-                  <div className="stat-item">
-                    <span className="stat-label">Forti</span>
-                    <div className="stat-value">
-                      <span className="stat-number">{classSnapshot.strong_understanding ?? '--'}%</span>
-                      <span className="stat-sub">forti</span>
-                    </div>
-                  </div>
-                  <div className="stat-item tertiary">
-                    <span className="stat-label">Superficiali</span>
-                    <div className="stat-value">
-                      <span className="stat-number">{classSnapshot.superficial_understanding ?? '--'}%</span>
-                      <span className="stat-sub">ragionamento</span>
-                    </div>
-                  </div>
-                  <div className="stat-item tertiary">
-                    <span className="stat-label">Errore concettuale</span>
-                    <div className="stat-value">
-                      <span className="stat-number">{classSnapshot.misconception ?? '--'}%</span>
-                      <span className="stat-sub">classe</span>
-                    </div>
-                  </div>
-                  <div className="stat-item tertiary">
-                    <span className="stat-label">Confusi</span>
-                    <div className="stat-value">
-                      <span className="stat-number">{classSnapshot.confused ?? '--'}%</span>
-                      <span className="stat-sub">classe</span>
-                    </div>
-                  </div>
-                </div>
-                {primaryMisconception ? (
-                  <div className="live-insight" style={{ marginTop: 16 }}>
-                    <div className="live-insight-icon">
-                      <span className="material-symbols-outlined">priority_high</span>
-                    </div>
-                    <div>
-                      <p>
-                        <span className="live-label">Errore concettuale principale:</span> {primaryMisconception.label || primaryMisconception.misconception}
-                      </p>
-                    </div>
-                  </div>
-                ) : null}
-                {run?.status !== 'completed' ? (
-                  <div className="insights-section">
-                    <div className="insight-header">
-                      <span>Aree di Difficoltà Chiave</span>
-                      {run?.status === 'running' ? (
-                        <div className="analyzing-badge">
-                          <span className="material-symbols-outlined spin">progress_activity</span>
-                          <span>Analisi</span>
-                        </div>
-                      ) : (
-                        <span className="waiting-badge">IN ATTESA</span>
-                      )}
-                    </div>
-                    <div className="skeleton-bars">
-                      <div className="skeleton-bar" style={{ width: run?.status === 'running' ? '100%' : '30%' }} />
-                      <div className="skeleton-bar" style={{ width: run?.status === 'running' ? '75%' : '25%' }} />
-                      <div className="skeleton-bar" style={{ width: run?.status === 'running' ? '50%' : '20%' }} />
-                    </div>
-                  </div>
-                ) : (
-                  <div className="results-section">
-                    <div className="insight-header">
-                      <span>Aree di Difficoltà Chiave</span>
-                    </div>
-                    <div className="struggle-list">
-                      {(run?.analysis?.misconception_clusters || []).slice(0, 3).map((cluster, i) => (
-                        <div key={i} className="struggle-item">
-                          <span className="struggle-label">{cluster.label}</span>
-                          <span className="struggle-count">{cluster.students?.length || 0} studenti</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {run?.status !== 'completed' ? (
-                  <div className="locked-section">
-                    <div className="insight-header">
-                      <span>Crescita Miglior Studente</span>
-                      <span className="locked-badge">{run?.status === 'running' ? 'IN ATTESA' : 'BLOCCATO'}</span>
-                    </div>
-                    <div className="locked-content">
-                      <span className="material-symbols-outlined">lock</span>
-                      <p>I dati saranno compilati al termine dell'analisi.</p>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="results-section">
-                    <div className="insight-header">
-                      <span>Gruppi Studenti</span>
-                    </div>
-                    <div className="groups-list">
-                      {(run?.analysis?.student_groups || []).map((group, i) => (
-                        <div key={i} className="group-item">
-                          <span className="group-name">{group.group_name}</span>
-                          <span className="group-students">{group.students_label || group.students?.join(', ') || 'nessuno studente in questo gruppo'}</span>
-                          <span className="group-students">{group.main_issue}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {run?.analysis?.teacher_action_plan?.length > 0 && run?.status === 'completed' ? (
-                  <div className="live-insight">
-                    <div className="live-insight-icon">
-                      <span className="material-symbols-outlined">lightbulb</span>
-                    </div>
-                    <div>
-                      <p>
-                        <span className="live-label">Azione:</span> {run.analysis.teacher_action_plan[0]?.title}
-                      </p>
-                    </div>
-                  </div>
-                ) : run?.status === 'running' ? (
-                  <div className="live-insight">
-                    <div className="live-insight-icon">
-                      <span className="material-symbols-outlined">lightbulb</span>
-                    </div>
-                    <div>
-                      <p>
-                        <span className="live-label">Insight Live:</span> Elaborazione insight...
-                      </p>
-                    </div>
-                  </div>
-                ) : null}
-                <div className="queue-section">
-                  <div className="queue-header">
-                    <div className="queue-icon">
-                      <span className="material-symbols-outlined">timer</span>
-                    </div>
-                    <h4>Coda di Elaborazione</h4>
-                  </div>
-                  <div className="queue-bar">
-                    <span>Avanzamento</span>
-                    <span className="queue-percent">{run?.progress || 0}%</span>
-                  </div>
-                  <div className="progress-bar">
-                    <div className="progress-fill" style={{ width: `${run?.progress || 0}%` }} />
-                  </div>
-                  <p className="queue-time">
-                    {run?.status === 'completed' ? (
-                      <>Analisi completa. <span>Pronto per revisione.</span></>
-                    ) : run?.status === 'running' ? (
-                      <>Esecuzione <span>{run.current_agent || 'Agente...'}</span>...</>
-                    ) : (
-                      <>Pronto per avviare l'analisi. Clicca <span>Conferma & Esegue</span> per iniziare.</>
-                    )}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </>
-        )}
+            </section>
+          ) : null}
 
-        {activeView === 'dashboard' && (
-          <div className="dashboard-view">
-            <div className="section-header">
-              <h2>Dashboard</h2>
-              <p>{run?.assessment?.title || 'Nessuna valutazione caricata'}</p>
-            </div>
-            <div className="dashboard-grid">
-              <div className="dashboard-card">
-                <h3>Info Valutazione</h3>
-                {run?.assessment ? (
-                  <div className="info-list">
-                    <div className="info-row"><span>Materia</span><span>{run.assessment.subject}</span></div>
-                    <div className="info-row"><span>Classe</span><span>{run.assessment.class_name}</span></div>
-                    <div className="info-row"><span>Obiettivo di apprendimento</span><span>{run.assessment.learning_objective}</span></div>
-                    <div className="info-row"><span>Domande</span><span>{run.assessment.questions?.length || 0}</span></div>
-                    <div className="info-row"><span>Studenti</span><span>{run.assessment.students?.length || 0}</span></div>
-                  </div>
-                ) : (
-                  <p className="muted">Nessuna valutazione caricata. Carica un PDF o usa il sample.</p>
-                )}
+          {activeView === 'dashboard' ? (
+            <section className="legacy-view">
+              <div className="section-heading">
+                <div>
+                  <div className="panel-kicker">Dashboard</div>
+                  <h3>Dettagli valutazione</h3>
+                </div>
               </div>
-              <div className="dashboard-card">
-                <h3>Domande</h3>
-                {run?.assessment?.questions?.length ? (
-                  <div className="questions-list">
-                    {run.assessment.questions.map((q, i) => (
-                      <div key={i} className="question-item">
-                        <span className="question-num">Q{q.index}</span>
-                        <span className="question-text">{q.text}</span>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="muted">Nessuna domanda caricata.</p>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {activeView === 'insights' && (
-          <div className="insights-view">
-            <div className="section-header">
-              <h2>Insight</h2>
-              <p>{run?.status === 'completed' ? 'Risultati analisi da tutti gli agenti' : run?.status === 'running' ? 'Analisi in corso...' : 'Completa l\'analisi per vedere gli insight'}</p>
-            </div>
-            {run?.status === 'completed' ? (
-              <div className="insights-grid">
-                <div className="insight-card">
-                  <h3>Riepilogo Domande</h3>
-                  <div className="insight-list">
-                    {run?.analysis?.question_summaries?.map((q, i) => (
-                      <div key={i} className="insight-item">
-                        <div className="insight-item-header">
-                          <span>Domanda {q.question_index}</span>
-                           <span className="accuracy-badge">{q.dominant_reasoning_type}</span>
-                        </div>
-                         <p>{q.diagnostic_note}</p>
-                          <p className="affected">Errore dominante: {q.dominant_misconception || 'Nessuno'}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-                <div className="insight-card">
-                  <h3>Errori Concettuali</h3>
-                  <div className="insight-list">
-                    {run?.analysis?.misconception_clusters?.map((m, i) => (
-                      <div key={i} className="insight-item">
-                        <div className="insight-item-header">
-                          <span>{m.label}</span>
-                           <span className={`severity-badge ${m.severity}`}>{severityLabel(m.severity)}</span>
-                        </div>
-                        <p>{m.description}</p>
-                         <p className="affected">Coinvolti: {m.students?.join(', ')}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-                <div className="insight-card">
-                  <h3>Piano d'Azione Insegnante</h3>
-                  <div className="insight-list">
-                    {run?.analysis?.teacher_action_plan?.map((a, i) => (
-                      <div key={i} className="insight-item">
-                        <div className="insight-item-header">
-                          <span>{a.title}</span>
-                          <span className="duration-badge">{a.duration_minutes} min</span>
-                        </div>
-                        <p>{a.rationale}</p>
-                         <p className="target">Destinatari: {a.target_students?.join(', ')}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-                <div className="insight-card">
-                  <h3>Attività di Recupero</h3>
-                  {run?.analysis?.recovery_activity ? (
-                    <div className="recovery-content">
-                      <p className="recovery-objective"><strong>Obiettivo:</strong> {run.analysis.recovery_activity.objective}</p>
-                      <div className="levels-list">
-                        {run.analysis.recovery_activity.levels?.map((level, i) => (
-                          <div key={i} className="level-item">
-                            <span className="level-label">{level.label}</span>
-                            <span className="level-focus">{level.focus}</span>
-                            <ul className="level-items">
-                              {level.items?.map((item, j) => <li key={j}>{item}</li>)}
-                            </ul>
-                          </div>
-                        ))}
-                      </div>
+              <div className="dashboard-mini-grid">
+                <article className="panel-card mini-card">
+                  <h4>Informazioni</h4>
+                  {run?.assessment ? (
+                    <div className="mini-list">
+                      <div><span>Materia</span><strong>{run.assessment.subject}</strong></div>
+                      <div><span>Classe</span><strong>{run.assessment.class_name}</strong></div>
+                      <div><span>Obiettivo</span><strong>{run.assessment.learning_objective}</strong></div>
+                      <div><span>Domande</span><strong>{run.assessment.questions?.length || 0}</strong></div>
                     </div>
                   ) : (
-                    <p className="muted">Nessuna attività di recupero generata.</p>
-                  )}
-                </div>
-                <div className="insight-card full">
-                  <h3>Punteggi Studenti</h3>
-                  <div className="scores-table">
-                    <div className="scores-header">
-                      <span>Studente</span>
-                        <span>Profilo</span>
-                      <span>Riepilogo</span>
+                    <div className="empty-state compact">
+                      <span className="material-symbols-outlined">info</span>
+                      <p>Nessuna valutazione caricata</p>
                     </div>
-                    {run?.analysis?.student_understanding_scores?.map((s, i) => (
-                      <div key={i} className="scores-row">
-                        <span>{s.student_name}</span>
-                         <span className="score-value">{s.reasoning_profile_it || s.reasoning_profile}</span>
-                        <span className="score-summary">{s.summary}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="insights-placeholder">
-                {run?.status === 'running' ? (
-                  <div className="placeholder-content">
-                    <span className="material-symbols-outlined spin" style={{ fontSize: 48 }}>progress_activity</span>
-                    <p>Analisi in corso...</p>
-                    <p className="muted">Attuale: {run?.current_agent}</p>
-                  </div>
-                ) : (
-                  <div className="placeholder-content">
-                    <span className="material-symbols-outlined" style={{ fontSize: 48, opacity: 0.3 }}>analytics</span>
-                    <p>Nessun insight ancora</p>
-                    <p className="muted">Carica una valutazione ed esegui l'analisi per vedere i risultati.</p>
-                  </div>
-                )}
-              </div>
-            )}
-            {run?.review?.final_report && (
-              <div className="export-section">
-                <button className="export-btn" onClick={exportMarkdown}>
-                  <span className="material-symbols-outlined">download</span>
-                  Esporta come Markdown
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-      </main>
+                  )}
+                </article>
 
-      {showUpload && (
+                <article className="panel-card mini-card">
+                  <h4>Domande</h4>
+                  {run?.assessment?.questions?.length ? (
+                    <div className="mini-list questions-list">
+                      {run.assessment.questions.map((question) => (
+                        <div key={question.index || question.text} className="question-row">
+                          <span>Q{question.index}</span>
+                          <strong>{question.text}</strong>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="empty-state compact">
+                      <span className="material-symbols-outlined">quiz</span>
+                      <p>Nessuna domanda disponibile</p>
+                    </div>
+                  )}
+                </article>
+              </div>
+            </section>
+          ) : null}
+        </main>
+      </div>
+
+      {extracting ? (
+        <div className="modal-overlay">
+          <div className="modal">
+            <div className="modal-header">
+              <h2>Elaborazione PDF</h2>
+            </div>
+            <div className="modal-body">
+              <div className="extraction-progress">
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${extractionProgress}%` }} />
+                </div>
+                <div className="progress-labels">
+                  <span>{extractionStatus || `Elaborazione in corso ${extractionProgress}%`}</span>
+                  <span>{extractionProgress}%</span>
+                </div>
+                <p className="progress-hint">Elaborazione dei PDF in corso. Questa operazione potrebbe richiedere qualche secondo.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {showUpload ? (
         <div className="modal-overlay" onClick={() => setShowUpload(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h2>Carica Valutazione</h2>
-              <button className="modal-close" onClick={() => setShowUpload(false)}>
+              <h2>Carica valutazione</h2>
+              <button className="modal-close" type="button" onClick={() => setShowUpload(false)}>
                 <span className="material-symbols-outlined">close</span>
               </button>
             </div>
             <div className="sample-section">
-              <button type="button" className="sample-btn" onClick={startSample} disabled={loading}>
+              <button className="sample-btn" type="button" onClick={startSample} disabled={loading}>
                 <span className="material-symbols-outlined">science</span>
-                Prova Classe Sample (Demo)
+                Prova classe sample
               </button>
             </div>
             <form onSubmit={handleUpload}>
               <div className="modal-body">
                 <label className="field">
                   <span>Materia</span>
-                  <input value={form.subject} onChange={(e) => setForm((f) => ({ ...f, subject: e.target.value }))} />
+                  <input value={form.subject} onChange={(e) => setForm((current) => ({ ...current, subject: e.target.value }))} />
                 </label>
                 <label className="field">
                   <span>Classe</span>
-                  <input value={form.class_name} onChange={(e) => setForm((f) => ({ ...f, class_name: e.target.value }))} />
+                  <input value={form.class_name} onChange={(e) => setForm((current) => ({ ...current, class_name: e.target.value }))} />
                 </label>
                 <label className="field">
                   <span>Obiettivo di apprendimento</span>
-                  <textarea rows="2" value={form.learning_objective} onChange={(e) => setForm((f) => ({ ...f, learning_objective: e.target.value }))} />
+                  <textarea rows="2" value={form.learning_objective} onChange={(e) => setForm((current) => ({ ...current, learning_objective: e.target.value }))} />
                 </label>
                 <label className="file-drop">
                   <input type="file" accept="application/pdf" multiple onChange={(e) => setFiles(Array.from(e.target.files || []))} />
-                  <span>{files.length ? `${files.length} PDF selezionati` : 'Trascina valutazione PDF qui o clicca per sfogliare'}</span>
+                  <span>{files.length ? `${files.length} PDF selezionati` : 'Trascina i PDF qui o clicca per sfogliare'}</span>
                 </label>
-                {files.length > 0 && (
-                  <div className="file-list">
-                    {files.map((f, i) => (
-                      <div key={i} className="file-item">
-                        <span className="material-symbols-outlined">description</span>
-                        <span>{f.name}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
               </div>
               <div className="modal-footer">
                 <button type="button" className="btn-secondary" onClick={() => setShowUpload(false)}>Annulla</button>
                 <button type="submit" className="btn-primary" disabled={loading || !files.length}>
-                  {loading ? 'Elaborazione...' : 'Carica & Estrai'}
+                  {loading ? 'Elaborazione...' : 'Carica e avvia'}
                 </button>
               </div>
             </form>
           </div>
         </div>
-      )}
+      ) : null}
 
-      {showReview && (
+      {showReview ? (
         <div className="modal-overlay" onClick={() => setShowReview(false)}>
           <div className="modal modal-lg" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h2>Rivedi Estrazione</h2>
-              <button className="modal-close" onClick={() => setShowReview(false)}>
+              <h2>Rivedi estrazione</h2>
+              <button className="modal-close" type="button" onClick={() => setShowReview(false)}>
                 <span className="material-symbols-outlined">close</span>
               </button>
             </div>
@@ -758,15 +969,15 @@ export default function App() {
                 onChange={(e) => setAssessmentDraft(e.target.value)}
                 rows={20}
               />
-              <p className="hint">Modifica domande, studenti o risposte se necessario.</p>
+              <p className="hint">Modifica solo i campi gia presenti nella struttura backend.</p>
             </div>
             <div className="modal-footer">
               <button type="button" className="btn-secondary" onClick={() => setShowReview(false)}>Annulla</button>
-              <button type="button" className="btn-primary" onClick={handleConfirmExtraction} disabled={loading}>Conferma & Esegui Analisi</button>
+              <button type="button" className="btn-primary" onClick={handleConfirmExtraction} disabled={loading}>Conferma e avvia analisi</button>
             </div>
           </div>
         </div>
-      )}
+      ) : null}
     </div>
   )
 }

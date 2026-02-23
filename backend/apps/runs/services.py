@@ -18,10 +18,11 @@ from django.utils import timezone
 from openai import OpenAI
 
 from apps.runs.models import AnalysisRun
+from apps.runs.class_understanding_score import compute_class_understanding_score
 from apps.ingestion.fixtures import fixture_assessment
 from apps.ingestion.pdf import extract_student_submission_from_pdf
 from apps.ingestion.sample_pdf import generate_sample_pdf_bytes_for_student
-from apps.reports.formatting import build_markdown_report
+from apps.reports.formatting import build_markdown_report, run_consistency_check
 
 
 def _append_trace(run: AnalysisRun, agent: str, status: str, summary: str) -> None:
@@ -201,6 +202,177 @@ FIXED_STUDENT_GROUPS = (
     ("confused", "Comprensione incerta"),
 )
 
+UNIVERSAL_ERROR_TYPES = {
+    "concept_confusion": "Confusione tra concetti",
+    "mechanical_application": "Applicazione meccanica",
+    "incomplete_reasoning": "Ragionamento incompleto",
+    "procedural_error": "Errore procedurale",
+    "wrong_mental_model": "Modello mentale errato",
+}
+
+MISCONCEPTION_TO_ERROR_TYPE = {
+    "compare_absolute_numbers": "concept_confusion",
+    "superficial_no_reasoning": "mechanical_application",
+    "confused_low_confidence": "incomplete_reasoning",
+    "incorrect_procedural": "procedural_error",
+    "weak_fraction_definition": "wrong_mental_model",
+    "cannot_visualize_fraction": "wrong_mental_model",
+    "mixed_inconsistent": "incomplete_reasoning",
+}
+
+UNIVERSAL_INTERVENTION_PLAYBOOK = {
+    "concept_confusion": {
+        "title": "Differenziazione esplicita dei concetti",
+        "objective": "Far distinguere in modo stabile due concetti che gli studenti trattano come equivalenti.",
+        "steps": [
+            {
+                "instruction": "Presenta due esempi molto simili e chiedi di classificarli in due categorie diverse.",
+                "prompt": "Quale criterio usi per separarli, non per descriverli?",
+            },
+            {
+                "instruction": "Costruisci una tabella \"stesso / diverso\" con differenze esplicite definite dagli studenti.",
+                "prompt": "Quale parola cambia il significato tra i due casi?",
+            },
+            {
+                "instruction": "Fai risolvere una coppia di casi in contrasto e chiedi una giustificazione in una frase.",
+                "prompt": "Perche la stessa regola non funziona in entrambi i casi?",
+            },
+        ],
+        "teacher_questions": [
+            "Quale criterio separa i due concetti?",
+            "Cosa cambierebbe se invertissi il criterio?",
+            "Come riconosci un caso limite?",
+        ],
+        "key_question": "Qual e il confine decisionale che separa i due concetti?",
+        "what_to_observe": [
+            "Gli studenti usano criteri stabili invece di parole vaghe.",
+            "La classificazione resta coerente anche in casi simili.",
+            "La spiegazione include confronto esplicito, non solo etichette.",
+        ],
+        "typical_error_to_correct": "Scambiare concetti perche condividono una caratteristica superficiale.",
+    },
+    "mechanical_application": {
+        "title": "Da regola ripetuta a scelta consapevole",
+        "objective": "Passare dall'esecuzione automatica alla scelta motivata della strategia.",
+        "steps": [
+            {
+                "instruction": "Proponi tre casi: uno adatto alla procedura abituale, uno ambiguo e uno non adatto.",
+                "prompt": "In quale caso useresti la procedura e in quale no?",
+            },
+            {
+                "instruction": "Richiedi una decisione prima dell'esecuzione: scelta, motivo, previsione dell'esito.",
+                "prompt": "Quale indizio ti fa scegliere questa strada?",
+            },
+            {
+                "instruction": "Confronta due strategie possibili e fai valutare vantaggi, limiti e rischi.",
+                "prompt": "Quando la tua strategia smette di funzionare?",
+            },
+        ],
+        "teacher_questions": [
+            "Perche scegli questa procedura qui?",
+            "Quale segnale ti direbbe di cambiare strategia?",
+            "Come verifichi che la scelta fosse adatta?",
+        ],
+        "key_question": "Quale criterio usi per decidere la strategia prima di applicarla?",
+        "what_to_observe": [
+            "La scelta della procedura viene motivata prima del calcolo o dell'esecuzione.",
+            "Gli studenti sanno dire quando una regola non e trasferibile.",
+            "Le giustificazioni fanno riferimento a condizioni, non a memoria meccanica.",
+        ],
+        "typical_error_to_correct": "Applicare sempre la stessa regola senza verificare se il contesto lo richiede.",
+    },
+    "incomplete_reasoning": {
+        "title": "Completare la catena logica",
+        "objective": "Rendere espliciti i passaggi mancanti tra intuizione iniziale e conclusione finale.",
+        "steps": [
+            {
+                "instruction": "Fornisci una soluzione incompleta e chiedi di individuare il primo salto logico.",
+                "prompt": "Quale passaggio manca per rendere valida la conclusione?",
+            },
+            {
+                "instruction": "Usa uno schema a tre blocchi: dato, trasformazione, conclusione.",
+                "prompt": "Quale evidenza collega questo blocco al successivo?",
+            },
+            {
+                "instruction": "Chiedi revisione tra pari con check-list dei passaggi obbligatori.",
+                "prompt": "Dove il ragionamento diventa implicito invece che esplicito?",
+            },
+        ],
+        "teacher_questions": [
+            "Quale passaggio manca qui?",
+            "Da quale evidenza ricavi questa conclusione?",
+            "Come giustifichi il passaggio intermedio?",
+        ],
+        "key_question": "Qual e il passaggio minimo necessario per rendere completo il ragionamento?",
+        "what_to_observe": [
+            "Gli studenti esplicitano i passaggi intermedi senza saltare.",
+            "Le conclusioni sono ancorate a evidenze dichiarate.",
+            "Diminuiscono risposte intuitive non giustificate.",
+        ],
+        "typical_error_to_correct": "Arrivare alla risposta corretta o plausibile senza catena logica verificabile.",
+    },
+    "procedural_error": {
+        "title": "Debug della procedura",
+        "objective": "Correggere sequenza, ordine e controllo dei passaggi procedurali.",
+        "steps": [
+            {
+                "instruction": "Mostra una procedura con un errore nascosto e chiedi di localizzarlo.",
+                "prompt": "In quale passaggio l'algoritmo smette di essere valido?",
+            },
+            {
+                "instruction": "Ricostruisci la sequenza corretta con carte-passaggio da ordinare.",
+                "prompt": "Perche questo passaggio deve venire prima dell'altro?",
+            },
+            {
+                "instruction": "Introduci un checkpoint di auto-controllo dopo ogni passaggio critico.",
+                "prompt": "Quale verifica rapida conferma che il passaggio e corretto?",
+            },
+        ],
+        "teacher_questions": [
+            "Dove nasce l'errore: input, trasformazione o controllo?",
+            "Quale passaggio e stato invertito o omesso?",
+            "Quale controllo finale intercetta l'errore prima della risposta?",
+        ],
+        "key_question": "Quale passaggio procedurale genera l'errore e quale controllo lo previene?",
+        "what_to_observe": [
+            "Gli studenti riconoscono il punto esatto in cui la procedura devia.",
+            "La sequenza dei passaggi viene rispettata con coerenza.",
+            "Compare un controllo sistematico, non occasionale.",
+        ],
+        "typical_error_to_correct": "Eseguire passaggi fuori ordine o senza checkpoint di verifica.",
+    },
+    "wrong_mental_model": {
+        "title": "Ricostruzione del modello mentale",
+        "objective": "Sostituire una rappresentazione interna non funzionale con un modello piu accurato.",
+        "steps": [
+            {
+                "instruction": "Elicita il modello attuale con una spiegazione rapida o uno schema personale.",
+                "prompt": "Come funziona, secondo te, questo sistema?",
+            },
+            {
+                "instruction": "Metti il modello sotto stress con un controesempio che ne mostra il limite.",
+                "prompt": "Quale previsione del tuo modello non regge in questo caso?",
+            },
+            {
+                "instruction": "Co-costruisci un nuovo modello operativo con regole di validita esplicite.",
+                "prompt": "Quale nuova regola descrive meglio tutti i casi osservati?",
+            },
+        ],
+        "teacher_questions": [
+            "Quale immagine mentale stai usando?",
+            "Quale fatto la mette in crisi?",
+            "Come riformuli il modello dopo la prova contraria?",
+        ],
+        "key_question": "Quale modello spiega tutti i casi senza contraddizioni?",
+        "what_to_observe": [
+            "Gli studenti rendono visibile il modello che guidava le scelte.",
+            "Accettano revisione del modello davanti a evidenze contrarie.",
+            "Usano il nuovo modello in casi nuovi, non solo in quello discusso.",
+        ],
+        "typical_error_to_correct": "Mantenere una rappresentazione intuitiva iniziale anche quando produce contraddizioni.",
+    },
+}
+
 
 def _taxonomy_label(key: str | None) -> str | None:
     if key is None:
@@ -239,13 +411,639 @@ def _clean_label(value: str | None, fallback: str) -> str:
     if not value:
         return fallback
     cleaned = value.strip()
-    if cleaned in {"Errore concettuale dominante", "Ragionamento misto o incoerente", "Nessun errore concettuale dominante"}:
+    if cleaned in {"Errore concettuale dominante", "Ragionamento misto o incoerente", "Nessuna misconcezione dominante"}:
         return fallback
     return cleaned
 
 
 def _is_specific_misconception_key(key: str | None) -> bool:
     return bool(key and key not in {"superficial_no_reasoning", "mixed_inconsistent"})
+
+
+def _infer_universal_error_type(primary_misconception: dict[str, Any]) -> str:
+    key = _normalize_misconception_key(primary_misconception.get("misconception"))
+    if key in MISCONCEPTION_TO_ERROR_TYPE:
+        return MISCONCEPTION_TO_ERROR_TYPE[key]
+
+    normalized_context = _normalize_text(
+        " ".join(
+            [
+                str(primary_misconception.get("label") or ""),
+                str(primary_misconception.get("description") or ""),
+                str(primary_misconception.get("misconception") or ""),
+            ]
+        )
+    )
+    if any(token in normalized_context for token in ["procedur", "sequenza", "passaggio", "ordine"]):
+        return "procedural_error"
+    if any(token in normalized_context for token in ["meccanic", "automat", "regola", "ripete"]):
+        return "mechanical_application"
+    if any(token in normalized_context for token in ["confond", "scambia", "confronta", "criterio"]):
+        return "concept_confusion"
+    if any(token in normalized_context for token in ["modello", "rappresentazione", "schema mentale", "intuizione"]):
+        return "wrong_mental_model"
+    return "incomplete_reasoning"
+
+
+def _build_intervention_from_error_type(error_type: str, target_students: list[str], duration_minutes: int) -> dict[str, Any]:
+    strategy = UNIVERSAL_INTERVENTION_PLAYBOOK.get(error_type) or UNIVERSAL_INTERVENTION_PLAYBOOK["incomplete_reasoning"]
+    return {
+        "title": strategy["title"],
+        "error_type": UNIVERSAL_ERROR_TYPES.get(error_type, UNIVERSAL_ERROR_TYPES["incomplete_reasoning"]),
+        "objective": strategy["objective"],
+        "steps": strategy["steps"],
+        "teacher_questions": strategy["teacher_questions"],
+        "key_question": strategy["key_question"],
+        "what_to_observe": strategy["what_to_observe"],
+        "typical_error_to_correct": strategy["typical_error_to_correct"],
+        "target_students": target_students,
+        "duration_minutes": duration_minutes,
+    }
+
+
+_CONTENT_STOPWORDS = {
+    "il",
+    "lo",
+    "la",
+    "i",
+    "gli",
+    "le",
+    "un",
+    "una",
+    "uno",
+    "di",
+    "da",
+    "del",
+    "della",
+    "dei",
+    "delle",
+    "in",
+    "con",
+    "su",
+    "per",
+    "tra",
+    "fra",
+    "e",
+    "o",
+    "ma",
+    "che",
+    "non",
+    "si",
+    "nel",
+    "nella",
+    "nei",
+    "nelle",
+    "the",
+    "and",
+    "or",
+    "to",
+    "of",
+    "for",
+    "with",
+    "is",
+    "are",
+    "this",
+    "that",
+}
+
+_GENERIC_REASONING_TOKENS = {
+    "errore",
+    "concettuale",
+    "ragionamento",
+    "procedura",
+    "confusione",
+    "incompleto",
+    "incerto",
+    "risposta",
+    "studenti",
+    "quesito",
+    "domanda",
+}
+
+_TOKEN_CANONICAL_MAP = {
+    "sin": "seno",
+    "seno": "seno",
+    "cos": "coseno",
+    "coseno": "coseno",
+    "tan": "tangente",
+    "tangente": "tangente",
+    "opposto": "lato_opposto",
+    "opposta": "lato_opposto",
+    "adiacente": "lato_adiacente",
+    "adiacenti": "lato_adiacente",
+    "ipotenusa": "ipotenusa",
+    "frazione": "frazione",
+    "frazioni": "frazione",
+    "equivalenti": "equivalenza",
+    "equivalente": "equivalenza",
+    "equivalenza": "equivalenza",
+    "denominatore": "denominatore",
+    "numeratore": "numeratore",
+    "rapporto": "rapporto",
+    "rapporti": "rapporto",
+    "equazione": "equazione",
+    "equazioni": "equazione",
+    "radice": "radice",
+    "potenza": "potenza",
+    "angolo": "angolo",
+    "angoli": "angolo",
+}
+
+
+def _canonical_content_token(token: str) -> str:
+    token = re.sub(r"[^a-zA-Z0-9_àèéìòù]", "", token.lower())
+    if not token or token in _CONTENT_STOPWORDS:
+        return ""
+    if token in _TOKEN_CANONICAL_MAP:
+        return _TOKEN_CANONICAL_MAP[token]
+    if len(token) <= 2:
+        return ""
+    return token
+
+
+def _extract_content_tokens(text: str) -> set[str]:
+    normalized = _normalize_text(text)
+    parts = re.findall(r"[a-zA-Z0-9_àèéìòù]+", normalized)
+    return {canon for canon in (_canonical_content_token(part) for part in parts) if canon and canon not in _GENERIC_REASONING_TOKENS}
+
+
+def _build_content_summary_from_tokens(tokens: set[str]) -> str:
+    if {"seno", "coseno", "lato_opposto", "lato_adiacente"}.issubset(tokens):
+        return "Confusione tra seno e coseno e tra i lati associati all'angolo."
+    if {"seno", "coseno"}.issubset(tokens):
+        return "Gli studenti confondono seno e coseno nella scelta del rapporto corretto."
+    if {"lato_opposto", "lato_adiacente"}.issubset(tokens):
+        return "Gli studenti non distinguono con stabilita lato opposto e lato adiacente rispetto all'angolo di riferimento."
+    if {"frazione", "equivalenza"}.issubset(tokens):
+        return "Gli studenti confrontano o trasformano frazioni senza preservare il valore di equivalenza."
+    if {"numeratore", "denominatore"}.issubset(tokens):
+        return "Gli studenti confondono il ruolo di numeratore e denominatore nel significato della frazione."
+    if {"equazione", "segno"}.issubset(tokens):
+        return "Gli studenti alterano il significato dell'equazione durante i passaggi di trasformazione."
+    top = sorted(tokens)[:3]
+    if not top:
+        return "Misconception di contenuto non ancora sufficientemente specificata."
+    focus = ", ".join(top)
+    return f"Gli studenti mostrano una misconcezione ricorrente su: {focus}."
+
+
+def _derive_content_misconception(assessment: dict[str, Any], evaluations: list[dict[str, Any]], question_indexes: list[int]) -> dict[str, Any] | None:
+    question_text_by_index = {question["index"]: question["text"] for question in assessment.get("questions", [])}
+    relevant_indexes = set(question_indexes or question_text_by_index.keys())
+    candidates = []
+    for item in evaluations:
+        if item.get("question_index") not in relevant_indexes:
+            continue
+        if item.get("correctness") == "correct":
+            continue
+        note = str(item.get("misconception_note") or "")
+        combined = " ".join(
+            [
+                note,
+                str(item.get("answer_text") or ""),
+                str(question_text_by_index.get(item.get("question_index"), "")),
+            ]
+        )
+        tokens = _extract_content_tokens(combined)
+        if not tokens:
+            continue
+        candidates.append(
+            {
+                "tokens": tokens,
+                "student": item.get("student_name"),
+                "question_index": item.get("question_index"),
+                "evidence": str(item.get("answer_text") or "").strip(),
+            }
+        )
+
+    if not candidates:
+        return None
+
+    clusters: list[dict[str, Any]] = []
+    for candidate in candidates:
+        assigned = False
+        for cluster in clusters:
+            overlap = len(cluster["tokens"] & candidate["tokens"])
+            if overlap >= 2 or (overlap >= 1 and len(candidate["tokens"]) <= 3):
+                cluster["tokens"] |= candidate["tokens"]
+                cluster["students"].add(candidate["student"])
+                cluster["questions"].add(candidate["question_index"])
+                if candidate["evidence"]:
+                    cluster["evidence"].append(candidate["evidence"])
+                assigned = True
+                break
+        if not assigned:
+            clusters.append(
+                {
+                    "tokens": set(candidate["tokens"]),
+                    "students": {candidate["student"]},
+                    "questions": {candidate["question_index"]},
+                    "evidence": [candidate["evidence"]] if candidate["evidence"] else [],
+                }
+            )
+
+    best = sorted(
+        clusters,
+        key=lambda cluster: (
+            -(len(cluster["students"]) * 3 + len(cluster["questions"]) * 2 + len(cluster["evidence"])),
+            -len(cluster["tokens"]),
+        ),
+    )[0]
+
+    summary = _build_content_summary_from_tokens(best["tokens"])
+    related_questions = sorted(q for q in best["questions"] if q is not None)
+    evidence = [quote for quote in best["evidence"] if quote][:2]
+    question_index = related_questions[0] if related_questions else None
+    question_text = question_text_by_index.get(question_index, "") if question_index is not None else ""
+    ready_example = ""
+    if question_text:
+        ready_example = f"Q{question_index}: {question_text}"
+        if evidence:
+            ready_example = f"{ready_example} | Errore osservato: \"{evidence[0]}\""
+
+    return {
+        "summary": summary,
+        "tokens": sorted(best["tokens"]),
+        "related_questions": related_questions,
+        "students": sorted(student for student in best["students"] if student),
+        "evidence_quotes": evidence,
+        "ready_example": ready_example,
+    }
+
+
+def _build_fast_exit_checks(assessment: dict[str, Any], related_questions: list[int], content_summary: str) -> list[str]:
+    questions_by_index = {question["index"]: question["text"] for question in assessment.get("questions", [])}
+    selected = [questions_by_index[q] for q in related_questions if q in questions_by_index][:2]
+    checks = []
+    for idx, text in enumerate(selected, start=1):
+        checks.append(f"Check {idx}: In 30 secondi, indica il criterio corretto per questo item: {text}")
+    while len(checks) < 2:
+        checks.append(f"Check {len(checks) + 1}: Spiega in una frase quale errore evitare rispetto a: {content_summary}")
+    return checks
+
+
+def _content_board_text(question_text: str, content_summary: str, error_type: str) -> list[str]:
+    return [
+        f"Scrivi alla lavagna: {question_text}",
+        f"Sottolinea il punto che crea la confusione: {content_summary}",
+        f"Cerchia il passaggio che separa la risposta corretta da quella errata per {error_type}.",
+    ]
+
+
+def _content_student_say(question_text: str, content_summary: str, evidence_quotes: list[str], error_type: str) -> list[str]:
+    answers = []
+    if evidence_quotes:
+        answers.extend([f'Risposta errata osservata: "{quote}"' for quote in evidence_quotes[:2]])
+    if error_type == "Confusione tra concetti":
+        answers.append("Probabile risposta: 'Ho scelto l'altro concetto perché mi sembrava uguale.'")
+    elif error_type == "Applicazione meccanica":
+        answers.append("Probabile risposta: 'Ho usato la regola di sempre perché prima funzionava.'")
+    elif error_type == "Errore procedurale":
+        answers.append("Probabile risposta: 'Ho fatto i passaggi nell'ordine che ricordavo.'")
+    elif error_type == "Modello mentale errato":
+        answers.append("Probabile risposta: 'Per me funziona così.'")
+    else:
+        answers.append(f"Probabile risposta: 'Non sono sicuro, ma mi sembra legato a {content_summary}.'")
+    answers.append(f"La risposta corretta deve riferirsi direttamente al quesito: {question_text}")
+    return answers
+
+
+def _content_teacher_reaction(error_type: str, content_summary: str, question_text: str, evidence_quotes: list[str]) -> list[str]:
+    reactions = [
+        f"Scrivi alla lavagna: {question_text}",
+        f"Chiedi: dove vi state confondendo rispetto a {content_summary}?",
+    ]
+    if evidence_quotes:
+        reactions.append(f"Poi mostra: '{evidence_quotes[0]}' e chiedi perché sembra plausibile ma non regge.")
+    reactions.extend(
+        [
+            "Chiedi agli studenti di dire ad alta voce quale dettaglio li ha portati alla risposta sbagliata.",
+            "Poi mostra un secondo quesito della stessa verifica e chiedi se commetterebbero lo stesso errore.",
+            f"Chiudi chiedendo: cosa fate per non ricadere in {content_summary}?",
+        ]
+    )
+    return reactions
+
+
+def _build_simulazione_in_aula(
+    question_text: str,
+    content_summary: str,
+    error_type: str,
+    evidence_quotes: list[str],
+) -> dict[str, Any]:
+    return {
+        "teacher_action": [
+            f"Scrivi alla lavagna: {question_text}",
+            f"Indica il punto esatto che attiva {content_summary}.",
+            "Mostra la correzione usando le stesse parole usate dagli studenti nell'errore.",
+        ],
+        "expected_student_mistakes": _content_student_say(question_text, content_summary, evidence_quotes, error_type)[:3],
+        "correction_flow": [
+            "1. Fai dire il ragionamento dello studente senza correggerlo subito.",
+            "2. Rimettere a confronto la risposta sbagliata con il testo del quesito.",
+            "3. Scrivi la regola corretta alla lavagna in linguaggio degli studenti.",
+            "4. Verifica con un secondo quesito della stessa verifica che il criterio regga.",
+        ],
+    }
+
+
+def _cognitive_insight(content_summary: str, error_type: str, question_text: str, evidence_quotes: list[str]) -> str:
+    summary = _normalize_text(content_summary)
+    if error_type == "Confusione tra concetti":
+        if any(token in summary for token in ["seno", "coseno", "angolo", "lato_opposto", "lato_adiacente"]):
+            return "Gli studenti si affidano alla somiglianza tra i termini e perdono il rapporto corretto con l'angolo e i lati di riferimento."
+        return "Gli studenti confondono due concetti vicini e scelgono in base alla somiglianza superficiale, non al criterio che li distingue."
+    if error_type == "Applicazione meccanica":
+        return "Gli studenti applicano una regola memorizzata senza controllare se il quesito richiede davvero quella strategia."
+    if error_type == "Errore procedurale":
+        return "Gli studenti ricordano i passaggi solo in parte e perdono il controllo dell'ordine o del punto in cui verificare il risultato."
+    if error_type == "Modello mentale errato":
+        return "Gli studenti usano un modello iniziale che sembra coerente, ma non descrive bene il problema reale e va sostituito."
+    return "Gli studenti saltano un passaggio intermedio e arrivano alla risposta senza una catena logica abbastanza solida."
+
+
+def _consequence_if_not_intervened(content_summary: str, error_type: str) -> str:
+    variants = _misconception_variants(content_summary)
+    focus = variants[0] if variants else content_summary
+    if error_type == "Confusione tra concetti":
+        return f"Se non intervieni, continueranno a usare {focus} anche quando il criterio corretto cambia, e l'errore si ripeterà in esercizi nuovi."
+    if error_type == "Applicazione meccanica":
+        return f"Se non intervieni, applicheranno la stessa routine su ogni quesito e sbaglieranno appena il formato cambia."
+    if error_type == "Errore procedurale":
+        return f"Se non intervieni, continueranno a perdere il controllo dei passaggi e faranno errori a catena nelle verifiche successive."
+    if error_type == "Modello mentale errato":
+        return f"Se non intervieni, il modello sbagliato resterà stabile e condizionerà tutto il lavoro futuro su questo tema."
+    return f"Se non intervieni, continueranno a rispondere per intuizione invece che per criterio, e l'errore si trascinerà nei prossimi compiti."
+
+
+def _domani_in_classe_line(content_summary: str, variants: list[str]) -> str:
+    focus = variants[0] if variants else content_summary
+    return f"Domani in classe: scrivi un item reale, fai dire dov'è la confusione su {focus} e chiudi con un secondo esempio lampo."
+
+
+def _misconception_variants(content_summary: str) -> list[str]:
+    summary = _normalize_text(content_summary)
+    variants = []
+    if any(token in summary for token in ["seno", "coseno"]):
+        variants.extend([
+            "confusione tra seno e coseno",
+            "scambio tra il rapporto giusto e quello sbagliato",
+            "uso casuale dei rapporti trigonometrici",
+        ])
+    if any(token in summary for token in ["opposto", "adiacente"]):
+        variants.extend([
+            "scambio tra lato opposto e lato adiacente",
+            "confusione tra i lati rispetto all'angolo",
+            "lettura imprecisa del lato di riferimento",
+        ])
+    if any(token in summary for token in ["frazione", "equivalenza"]):
+        variants.extend([
+            "uso del numero senza rispettare la relazione",
+            "lettura superficiale della frazione",
+            "confronto errato del valore rappresentato",
+        ])
+    if any(token in summary for token in ["procedura", "passaggio", "ordine"]):
+        variants.extend([
+            "ordine dei passaggi non controllato",
+            "sequenza applicata in modo automatico",
+            "passaggio operativo saltato o invertito",
+        ])
+    if not variants:
+        variants.extend([
+            content_summary,
+            "confusione sul criterio corretto",
+            "uso del segnale sbagliato per decidere",
+        ])
+    return list(dict.fromkeys([variant for variant in variants if variant]))
+
+
+def _build_topic_grounded_intervention(
+    assessment: dict[str, Any],
+    error_type: str,
+    content_summary: str,
+    ready_example: str,
+    evidence_quotes: list[str],
+    related_questions: list[int],
+    target_students: list[str],
+    duration_minutes: int,
+    *,
+    consolidation: bool = False,
+) -> dict[str, Any]:
+    base = UNIVERSAL_INTERVENTION_PLAYBOOK.get(error_type) or UNIVERSAL_INTERVENTION_PLAYBOOK["incomplete_reasoning"]
+    error_label = UNIVERSAL_ERROR_TYPES.get(error_type, UNIVERSAL_ERROR_TYPES["incomplete_reasoning"])
+    variants = _misconception_variants(content_summary)
+    objective = f"Correggere la misconcezione: {content_summary}"
+    if consolidation:
+        objective = f"Consolidare il trasferimento dopo la correzione di: {content_summary}"
+    title_prefix = "Consolidamento" if consolidation else "Intervento mirato"
+    why_this_helps = f"Combina il pattern cognitivo ({error_label.lower()}) con il contenuto realmente emerso nelle risposte."
+    steps = []
+    for step in base["steps"]:
+        steps.append(
+            {
+                "instruction": f"{step['instruction']} Focus disciplinare: {content_summary}",
+                "prompt": step.get("prompt"),
+            }
+        )
+    question_text = ready_example.split(" | Errore osservato:")[0]
+    why_error_happens = _cognitive_insight(content_summary, error_label, question_text, evidence_quotes)
+    teacher_questions = list(base["teacher_questions"]) + [
+        f"Quale elemento del quesito vi fa scegliere tra: {variants[0] if variants else content_summary}?",
+        "Quale confronto tra due casi simili mostra che ora il criterio e corretto?",
+    ]
+    classroom_script = _content_teacher_reaction(error_type, content_summary, question_text or content_summary, evidence_quotes)
+    expected_student_say = _content_student_say(question_text or content_summary, content_summary, evidence_quotes, error_type)
+    what_to_observe = list(base["what_to_observe"]) + [
+        f"Gli studenti non ripetono la misconcezione specifica: {content_summary}",
+    ]
+    return {
+        "title": f"{title_prefix}: {base['title']}",
+        "error_type": error_label,
+        "content_misconception_summary": content_summary,
+        "objective": objective,
+        "why_this_helps": why_this_helps,
+        "perche_succede_questo_errore": why_error_happens,
+        "varianti_misconception": variants[:3],
+        "concrete_example": ready_example or question_text or content_summary,
+        "board_text": _content_board_text(question_text or content_summary, content_summary, error_label),
+        "expected_student_say": expected_student_say,
+        "teacher_reaction_steps": classroom_script,
+        "ready_to_use_example": ready_example or "Usa un item reale della verifica dove la misconcezione e emersa.",
+        "steps": steps,
+        "teacher_questions": teacher_questions,
+        "key_question": base["key_question"],
+        "what_to_observe": what_to_observe,
+        "typical_error_to_correct": base["typical_error_to_correct"],
+        "fast_exit_check": _build_fast_exit_checks(assessment, related_questions, content_summary),
+        "simulazione_in_aula": _build_simulazione_in_aula(question_text or content_summary, content_summary, error_label, evidence_quotes),
+        "target_students": target_students,
+        "duration_minutes": duration_minutes,
+    }
+
+
+def _build_short_follow_up(
+    assessment: dict[str, Any],
+    error_type: str,
+    content_summary: str,
+    ready_example: str,
+    evidence_quotes: list[str],
+    related_questions: list[int],
+    target_students: list[str],
+) -> dict[str, Any]:
+    questions_by_index = {question["index"]: question["text"] for question in assessment.get("questions", [])}
+    one_question = questions_by_index.get(related_questions[0], ready_example or content_summary)
+    error_label = UNIVERSAL_ERROR_TYPES.get(error_type, UNIVERSAL_ERROR_TYPES["incomplete_reasoning"])
+    why_error_happens = _cognitive_insight(content_summary, error_label, one_question, evidence_quotes)
+    variants = _misconception_variants(content_summary)
+    return {
+        "title": "Richiamo rapido",
+        "is_short_follow_up": True,
+        "objective": f"Verificare subito che la correzione di {content_summary} regga su un secondo item.",
+        "perche_succede_questo_errore": why_error_happens,
+        "varianti_misconception": variants[:2],
+        "teacher_prompt": [
+            "Dove vi state confondendo adesso?",
+            f"Cosa vi ha fatto scegliere questa risposta su {one_question}?",
+            f"Ripetete il criterio senza usare la formula: {variants[0] if variants else content_summary}.",
+        ],
+        "fast_exit_check": [
+            f"Indica in una frase cosa NON devi fare più su: {content_summary}",
+            "Segna con un dito il passaggio che ti ha fatto cambiare idea.",
+        ],
+        "domani_in_classe": _domani_in_classe_line(content_summary, variants),
+        "target_students": target_students,
+        "duration_minutes": 5,
+    }
+
+
+def _promote_content_misconception(primary_misconception: dict[str, Any], content_signal: dict[str, Any] | None) -> dict[str, Any]:
+    if not content_signal:
+        return primary_misconception
+    summary = str(content_signal.get("summary") or "").strip()
+    if not summary:
+        return primary_misconception
+    promoted = dict(primary_misconception)
+    promoted["content_misconception_summary"] = summary
+    promoted["content_tokens"] = content_signal.get("tokens", [])
+    promoted["content_ready_example"] = content_signal.get("ready_example", "")
+    promoted["content_related_questions"] = content_signal.get("related_questions", [])
+    promoted["content_evidence_quotes"] = content_signal.get("evidence_quotes", [])
+    promoted["label"] = summary
+    promoted["description"] = summary
+    promoted["content_primary"] = True
+    if not promoted.get("misconception"):
+        promoted["misconception"] = "content_specific"
+    return promoted
+
+
+def _priority_label_from_metrics(*, error_rate: float, conceptual_importance: int, affected_students: int, indirect_students: int, core_understanding: bool) -> str:
+    if error_rate >= 0.5:
+        return "ALTA"
+    if core_understanding and error_rate > 0.4:
+        return "ALTA"
+    if error_rate >= 0.3:
+        return "MEDIA"
+    return "BASSA"
+
+
+def _priority_score_from_metrics(*, error_rate: float, conceptual_importance: int, affected_students: int, indirect_students: int) -> int:
+    return round((error_rate * 100) + (conceptual_importance * 10) + (affected_students * 4) + (indirect_students * 2))
+
+
+def _map_students_to_misconception(
+    assessment: dict[str, Any],
+    evaluations: list[dict[str, Any]],
+    student_profiles: list[dict[str, Any]],
+    primary_misconception: dict[str, Any],
+) -> list[str]:
+    related_questions = set(primary_misconception.get("content_related_questions") or primary_misconception.get("questions") or [])
+    if not related_questions:
+        return [profile["student_name"] for profile in student_profiles if profile.get("group") in {"misconception", "confused"}]
+
+    direct_students = {
+        item["student_name"]
+        for item in evaluations
+        if item.get("question_index") in related_questions
+        and _normalize_misconception_key(item.get("misconception_type")) == _normalize_misconception_key(primary_misconception.get("misconception"))
+    }
+    indirect_students = {
+        profile["student_name"]
+        for profile in student_profiles
+        if profile.get("group") in {"misconception", "confused"}
+        and any(item.get("question_index") in related_questions and item.get("correctness") != "correct" for item in evaluations if item.get("student_name") == profile.get("student_name"))
+    }
+    mapped = sorted({*direct_students, *indirect_students})
+    if mapped:
+        return mapped
+    profile_names = [
+        profile["student_name"]
+        for profile in student_profiles
+        if profile.get("student_name") and profile.get("group") in {"misconception", "confused"}
+    ]
+    if profile_names:
+        return profile_names
+    return []
+
+
+def _finalize_primary_misconception(
+    assessment: dict[str, Any],
+    evaluations: list[dict[str, Any]],
+    student_profiles: list[dict[str, Any]],
+    primary_misconception: dict[str, Any],
+) -> dict[str, Any]:
+    finalized = dict(primary_misconception)
+    mapped_students = _map_students_to_misconception(assessment, evaluations, student_profiles, finalized)
+    if mapped_students:
+        finalized["students"] = mapped_students
+
+    related_questions = set(finalized.get("content_related_questions") or finalized.get("questions") or [])
+    primary_key = _normalize_misconception_key(finalized.get("misconception"))
+    if related_questions and primary_key:
+        direct_students = {
+            item["student_name"]
+            for item in evaluations
+            if item.get("question_index") in related_questions
+            and _normalize_misconception_key(item.get("misconception_type")) == primary_key
+        }
+        indirect_students = {
+            profile["student_name"]
+            for profile in student_profiles
+            if profile.get("group") in {"misconception", "confused"}
+            and any(item.get("question_index") in related_questions and item.get("correctness") != "correct" for item in evaluations if item.get("student_name") == profile.get("student_name"))
+        }
+        total_related_students = {
+            item.get("student_id")
+            for item in evaluations
+            if item.get("question_index") in related_questions and item.get("student_id")
+        }
+        total_related_count = max(len(total_related_students), len(assessment.get("students", [])) or 1)
+        affected = sorted({*direct_students, *indirect_students} or set(mapped_students))
+        error_rate = len(affected) / total_related_count if total_related_count else 0.0
+        severity_weight = MISCONCEPTION_TAXONOMY.get(primary_key, {}).get("severity_weight", 2)
+        foundational = bool(finalized.get("content_primary")) or bool(finalized.get("content_misconception_summary")) or len(related_questions) >= 2 or severity_weight >= 3
+        priority = _priority_label_from_metrics(
+            error_rate=error_rate,
+            conceptual_importance=severity_weight,
+            affected_students=len(direct_students),
+            indirect_students=len(indirect_students),
+            core_understanding=foundational,
+        )
+        finalized["priority"] = priority
+        if foundational and error_rate > 0.4:
+            finalized["priority"] = "ALTA"
+        finalized["priority_score"] = _priority_score_from_metrics(
+            error_rate=error_rate,
+            conceptual_importance=severity_weight,
+            affected_students=len(direct_students),
+            indirect_students=len(indirect_students),
+        )
+        finalized["error_rate"] = round(error_rate, 2)
+        finalized["direct_student_count"] = len(direct_students)
+        finalized["indirect_student_count"] = len(indirect_students)
+        finalized["affected_students"] = affected
+    elif finalized.get("students"):
+        finalized["affected_students"] = finalized["students"]
+    return finalized
 
 
 def _dominant_question_misconception(subset: list[dict[str, Any]]) -> str | None:
@@ -398,6 +1196,7 @@ def _fallback_answer_evaluation(question: dict[str, Any], answer_text: str, stud
             "correctness": "unclear",
             "reasoning_type": "guessing",
             "misconception_type": None,
+            "misconception_note": None,
             "confidence": 0.12,
         }
 
@@ -501,6 +1300,7 @@ def _fallback_answer_evaluation(question: dict[str, Any], answer_text: str, stud
         "correctness": correctness,
         "reasoning_type": reasoning_type,
         "misconception_type": misconception_type,
+        "misconception_note": None,
         "confidence": confidence,
     }
 
@@ -539,37 +1339,42 @@ def evaluate_answer(question: dict[str, Any], answer_text: str, student_name: st
             "correctness": llm_result["correctness"],
             "reasoning_type": llm_result["reasoning_type"],
             "misconception_type": misconception_key,
+            "misconception_note": llm_misconception,
             "confidence": round(float(llm_result["confidence"]), 2),
         }
     return _fallback_answer_evaluation(question, answer_text, student_name)
 
 
-def create_run_from_uploads(*, subject: str, class_name: str, learning_objective: str, uploaded_files: list[Any]) -> AnalysisRun:
-    filenames = [file.name for file in uploaded_files]
-    run = _create_run(
-        subject,
-        class_name,
-        learning_objective,
-        pdf_filename=", ".join(filenames),
-        source_files=filenames,
-    )
+def _ingest_documents_background(run_id: UUID, file_paths: list[str]) -> None:
+    close_old_connections()
     try:
+        run = AnalysisRun.objects.get(pk=run_id)
+        run.status = AnalysisRun.Status.RUNNING
+        run.current_agent = "DocumentIngestionAgent"
+        run.progress = 5
+        run.save(update_fields=["status", "current_agent", "progress", "updated_at"])
+        time.sleep(0.3)
+
         submissions = []
-        for index, uploaded_file in enumerate(uploaded_files, start=1):
-            run.pdf_file.save(uploaded_file.name, uploaded_file, save=True)
+        total = len(file_paths)
+        for index, file_path in enumerate(file_paths, start=1):
             extracted = extract_student_submission_from_pdf(
-                Path(run.pdf_file.path),
+                Path(file_path),
                 student_label=f"Studente {index}",
                 fallback_to_fixture=settings.DEMO_FALLBACK_TO_FIXTURE,
             )
             submissions.append(extracted)
             _append_trace(run, "DocumentIngestionAgent", "completed", extracted["summary"])
+            run.progress = 5 + int((index / total) * 15)
+            run.save(update_fields=["progress", "trace", "updated_at"])
+            time.sleep(0.2)
+
         run.document = {
-            "page_count": len(uploaded_files),
+            "page_count": len(file_paths),
             "document_pages": [],
             "raw_extraction": {
                 "source": "batch-upload",
-                "source_files": filenames,
+                "source_files": [Path(fp).name for fp in file_paths],
                 "submissions": [
                     {
                         "student_display_name": item["document"]["raw_extraction"].get("student_display_name"),
@@ -584,54 +1389,130 @@ def create_run_from_uploads(*, subject: str, class_name: str, learning_objective
         }
         run.assessment = _merge_submissions(submissions)
         run.status = AnalysisRun.Status.REVIEW_REQUIRED if run.document["needs_review"] else AnalysisRun.Status.READY
-        run.progress = 18
+        run.progress = 20
         run.save()
     except Exception as exc:  # noqa: BLE001
-        run.status = AnalysisRun.Status.FAILED
-        run.errors = [str(exc)]
-        _append_trace(run, "DocumentIngestionAgent", "failed", str(exc))
-        run.save()
+        try:
+            run = AnalysisRun.objects.get(pk=run_id)
+            run.status = AnalysisRun.Status.FAILED
+            run.errors = list(run.errors or []) + [str(exc), traceback.format_exc()]
+            _append_trace(run, "DocumentIngestionAgent", "failed", str(exc))
+            run.save(update_fields=["status", "errors", "trace", "updated_at"])
+        except Exception:
+            pass
+    finally:
+        close_old_connections()
+        import shutil
+        tmpdir = file_paths[0].rsplit("/", 1)[0] if file_paths else None
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def create_run_from_uploads(*, subject: str, class_name: str, learning_objective: str, uploaded_files: list[Any]) -> AnalysisRun:
+    filenames = [file.name for file in uploaded_files]
+    run = _create_run(
+        subject,
+        class_name,
+        learning_objective,
+        pdf_filename=", ".join(filenames),
+        source_files=filenames,
+    )
+    import tempfile
+    file_paths = []
+    tmpdir = tempfile.mkdtemp()
+    for index, uploaded_file in enumerate(uploaded_files, start=1):
+        safe_name = f"student_{index}_{uploaded_file.name}"
+        tmp_path = Path(tmpdir) / safe_name
+        with open(tmp_path, "wb") as f:
+            for chunk in uploaded_file.chunks():
+                f.write(chunk)
+        file_paths.append(str(tmp_path))
+    thread = threading.Thread(target=_ingest_documents_background, args=(run.id, file_paths), daemon=True)
+    thread.start()
     return run
 
 
-def create_sample_run() -> AnalysisRun:
-    sample_files = []
-    students = [item["display_name"] for item in fixture_assessment()["students"]]
-    for student_name in students:
-        sample_files.append((student_name, generate_sample_pdf_bytes_for_student(student_name)))
-    from django.core.files.base import ContentFile
+def _sample_run_background(run_id: UUID, sample_files: list[tuple[str, bytes]]) -> None:
+    close_old_connections()
+    import shutil
+    import tempfile
+    tmpdir = tempfile.mkdtemp()
+    try:
+        run = AnalysisRun.objects.get(pk=run_id)
+        run.status = AnalysisRun.Status.RUNNING
+        run.current_agent = "DocumentIngestionAgent"
+        run.progress = 5
+        run.save(update_fields=["status", "current_agent", "progress", "updated_at"])
+        time.sleep(0.3)
 
-    run = _create_run("Matematica", "1A", "Comprendere le frazioni equivalenti", pdf_filename="sample_batch", source_files=[f"{name}.pdf" for name in students])
-    submissions = []
-    for index, (student_name, pdf_bytes) in enumerate(sample_files, start=1):
-        uploaded = ContentFile(pdf_bytes)
-        uploaded.name = f"{student_name.lower()}.pdf"
-        run.pdf_file.save(uploaded.name, uploaded, save=True)
-        extracted = extract_student_submission_from_pdf(Path(run.pdf_file.path), student_label=student_name, fallback_to_fixture=True)
-        submissions.append(extracted)
-        _append_trace(run, "DocumentIngestionAgent", "completed", extracted["summary"])
-    run.document = {
-        "page_count": len(submissions),
-        "document_pages": [],
-        "raw_extraction": {
-            "source": "sample-batch",
-            "source_files": [item["document"]["raw_extraction"]["student_display_name"] for item in submissions],
-            "submissions": [
-                {
-                    "student_display_name": item["document"]["raw_extraction"].get("student_display_name"),
-                    "source": item["document"]["raw_extraction"].get("source"),
-                    "openai_error": item["document"]["raw_extraction"].get("openai_error"),
-                }
-                for item in submissions
-            ],
-        },
-        "extraction_confidence": round(sum(item["document"]["extraction_confidence"] for item in submissions) / len(submissions), 2),
-        "needs_review": any(item["document"]["needs_review"] for item in submissions),
-    }
-    run.assessment = _merge_submissions(submissions)
-    run.status = AnalysisRun.Status.REVIEW_REQUIRED if run.document["needs_review"] else AnalysisRun.Status.READY
-    run.progress = 18
-    run.save()
+        file_paths = []
+        for student_name, pdf_bytes in sample_files:
+            safe_name = f"{student_name.lower().replace(' ', '_')}.pdf"
+            tmp_path = Path(tmpdir) / safe_name
+            with open(tmp_path, "wb") as f:
+                f.write(pdf_bytes)
+            file_paths.append((student_name, str(tmp_path)))
+
+        submissions = []
+        total = len(file_paths)
+        for index, (student_name, file_path) in enumerate(file_paths, start=1):
+            extracted = extract_student_submission_from_pdf(
+                Path(file_path),
+                student_label=student_name,
+                fallback_to_fixture=True,
+            )
+            submissions.append(extracted)
+            _append_trace(run, "DocumentIngestionAgent", "completed", extracted["summary"])
+            run.progress = 5 + int((index / total) * 15)
+            run.save(update_fields=["progress", "trace", "updated_at"])
+            time.sleep(0.2)
+
+        run.document = {
+            "page_count": len(submissions),
+            "document_pages": [],
+            "raw_extraction": {
+                "source": "sample-batch",
+                "source_files": [item["document"]["raw_extraction"]["student_display_name"] for item in submissions],
+                "submissions": [
+                    {
+                        "student_display_name": item["document"]["raw_extraction"].get("student_display_name"),
+                        "source": item["document"]["raw_extraction"].get("source"),
+                        "openai_error": item["document"]["raw_extraction"].get("openai_error"),
+                    }
+                    for item in submissions
+                ],
+            },
+            "extraction_confidence": round(sum(item["document"]["extraction_confidence"] for item in submissions) / len(submissions), 2),
+            "needs_review": any(item["document"]["needs_review"] for item in submissions),
+        }
+        run.assessment = _merge_submissions(submissions)
+        run.status = AnalysisRun.Status.REVIEW_REQUIRED if run.document["needs_review"] else AnalysisRun.Status.READY
+        run.progress = 20
+        run.save()
+    except Exception as exc:  # noqa: BLE001
+        try:
+            run = AnalysisRun.objects.get(pk=run_id)
+            run.status = AnalysisRun.Status.FAILED
+            run.errors = list(run.errors or []) + [str(exc), traceback.format_exc()]
+            _append_trace(run, "DocumentIngestionAgent", "failed", str(exc))
+            run.save(update_fields=["status", "errors", "trace", "updated_at"])
+        except Exception:
+            pass
+    finally:
+        close_old_connections()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def create_sample_run() -> AnalysisRun:
+    students = [item["display_name"] for item in fixture_assessment()["students"]]
+    sample_files = [(name, generate_sample_pdf_bytes_for_student(name)) for name in students]
+    run = _create_run(
+        "Matematica", "1A", "Comprendere le frazioni equivalenti",
+        pdf_filename="sample_batch",
+        source_files=[f"{name}.pdf" for name in students],
+    )
+    thread = threading.Thread(target=_sample_run_background, args=(run.id, sample_files), daemon=True)
+    thread.start()
     return run
 
 
@@ -753,14 +1634,21 @@ def run_complete_analysis(run: AnalysisRun, assessment: dict[str, Any]) -> Analy
     time.sleep(0.4)
 
     action_plan, suggested_reteaching_strategy = plan_teacher_actions(assessment, primary_misconception, misconception_clusters, student_clusters)
+    if suggested_reteaching_strategy.get("error_type"):
+        primary_misconception["error_type"] = suggested_reteaching_strategy["error_type"]
     _simulate_progress(run, "TeacherActionAgent", AnalysisRun.Status.RUNNING, 90, "Piano didattico centrato sulla misconcezione principale preparato.")
     time.sleep(0.4)
 
-    recovery_activity = generate_recovery_activity(assessment, misconception_clusters, student_clusters)
+    recovery_activity = generate_recovery_activity(assessment, misconception_clusters, student_clusters, primary_misconception)
     _simulate_progress(run, "RecoveryGeneratorAgent", AnalysisRun.Status.RUNNING, 96, "Attività di recupero differenziata pronta.")
     time.sleep(0.3)
 
     class_snapshot = _build_class_snapshot(student_profiles)
+    
+    is_consistent, consistency_issues = run_consistency_check(primary_misconception, action_plan, class_snapshot, question_summaries)
+    if not is_consistent:
+        _append_trace(run, "ReviewerAgent", "warning", f"Incoerenze rilevate: {consistency_issues}")
+    
     _simulate_progress(run, "ReviewerAgent", AnalysisRun.Status.RUNNING, 98, "Sintesi finale e report in preparazione.")
     final_report = build_markdown_report(
         run,
@@ -780,10 +1668,12 @@ def run_complete_analysis(run: AnalysisRun, assessment: dict[str, Any]) -> Analy
         recovery_activity,
     )
     review_notes = [
-        f"Errore concettuale principale: {_clean_label(primary_misconception.get('label'), 'Nessun errore concettuale dominante')}.",
+        f"Errore concettuale principale: {_clean_label(primary_misconception.get('label'), 'Nessuna misconcezione dominante')}.",
         "Le raccomandazioni partono dal ragionamento osservato, non solo dalla correttezza.",
         "I gruppi studenti distinguono comprensione solida, superficiale, errore concettuale e comprensione incerta.",
     ]
+
+    class_understanding = compute_class_understanding_score(evaluations, student_profiles)
 
     run.analysis = {
         "answer_evaluations": evaluations,
@@ -801,6 +1691,11 @@ def run_complete_analysis(run: AnalysisRun, assessment: dict[str, Any]) -> Analy
         "teacher_action_plan": action_plan,
         "suggested_reteaching_strategy": suggested_reteaching_strategy,
         "recovery_activity": recovery_activity,
+        "class_understanding_score": class_understanding["class_understanding_score"],
+        "class_understanding_label": class_understanding["class_understanding_label"],
+        "accuracy_score": class_understanding["accuracy_score"],
+        "reasoning_quality_score": class_understanding["reasoning_quality_score"],
+        "stability_score": class_understanding["stability_score"],
     }
     run.review = {"review_notes": review_notes, "final_report": final_report}
     run.status = AnalysisRun.Status.COMPLETED
@@ -904,9 +1799,25 @@ def detect_misconceptions(
     candidate_map: dict[str, dict[str, Any]] = {}
     for key, supports in question_support.items():
         related_questions = sorted({support["question_index"] for support in supports})
-        affected_ids = sorted({sid for support in supports for sid in support["student_ids"] if sid})
-        affected = sorted({student for support in supports for student in support["students"]})
+        direct_ids = {sid for support in supports for sid in support["student_ids"] if sid}
+        indirect_ids = {
+            item.get("student_id")
+            for q in related_questions
+            for item in evals_by_question.get(q, [])
+            if item.get("student_id")
+            and item.get("student_id") not in direct_ids
+            and item.get("correctness") in {"incorrect", "unclear"}
+        }
+        indirect_ids = {sid for sid in indirect_ids if sid}
+        affected_ids = sorted({*direct_ids, *indirect_ids})
+        affected = sorted({student for support in supports for student in support["students"]} | {
+            item["student_name"]
+            for q in related_questions
+            for item in evals_by_question.get(q, [])
+            if item.get("student_name") and item.get("correctness") in {"incorrect", "unclear"}
+        })
         student_count = len(affected_ids)
+        indirect_count = len(indirect_ids)
         question_count = len(related_questions)
         evidence_quotes = [
             eval_["answer_text"]
@@ -926,8 +1837,30 @@ def detect_misconceptions(
                 }
             )
             continue
-        importance_score = (student_count * MISCONCEPTION_TAXONOMY[key]["severity_weight"]) + (question_count * 2)
-        severity = "high" if question_count >= 2 and student_count >= 3 else "medium"
+        total_related_students = {
+            item.get("student_id")
+            for q in related_questions
+            for item in evals_by_question.get(q, [])
+            if item.get("student_id")
+        }
+        total_related_count = max(len(total_related_students), len(assessment.get("students", [])) or 1)
+        error_rate = len(affected_ids) / total_related_count
+        conceptual_importance = MISCONCEPTION_TAXONOMY[key]["severity_weight"]
+        priority = _priority_label_from_metrics(
+            error_rate=error_rate,
+            conceptual_importance=conceptual_importance,
+            affected_students=len(affected_ids),
+            indirect_students=indirect_count,
+            core_understanding=question_count >= 2 or conceptual_importance >= 3,
+        )
+        priority_score = _priority_score_from_metrics(
+            error_rate=error_rate,
+            conceptual_importance=conceptual_importance,
+            affected_students=len(affected_ids),
+            indirect_students=indirect_count,
+        )
+        importance_score = (student_count * MISCONCEPTION_TAXONOMY[key]["severity_weight"]) + (question_count * 2) + indirect_count
+        severity = "high" if priority == "ALTA" else "medium" if priority == "MEDIA" else "low"
         candidate_map[key] = {
             "id": key,
             "misconception": key,
@@ -940,6 +1873,11 @@ def detect_misconceptions(
             "frequency": student_count,
             "question_count": question_count,
             "importance_score": importance_score,
+            "priority": priority,
+            "priority_score": priority_score,
+            "error_rate": round(error_rate, 2),
+            "direct_student_count": len(direct_ids),
+            "indirect_student_count": indirect_count,
             "is_dominant": is_dominant,
         }
 
@@ -948,7 +1886,13 @@ def detect_misconceptions(
 
     forced_primary = _primary_misconception_from_questions(question_support, question_dominant)
     if forced_primary:
-        primary_misconception = forced_primary
+        content_signal = _derive_content_misconception(assessment, evaluations, forced_primary.get("questions", []))
+        primary_misconception = _finalize_primary_misconception(
+            assessment,
+            evaluations,
+            student_profiles,
+            _promote_content_misconception(forced_primary, content_signal),
+        )
         secondary = [cluster for cluster in clusters if cluster["id"] != forced_primary["id"]][:2]
         primary_misconception["secondary"] = secondary
         for cluster in clusters:
@@ -957,7 +1901,6 @@ def detect_misconceptions(
         return clusters[:3], evidence_map, severity_estimates, primary_misconception, hidden_patterns
 
     if not dominant_clusters and clusters:
-        # Promote the strongest recurring pattern when it spans multiple questions, even if the student count is near the threshold.
         strongest = clusters[0]
         if strongest.get("question_count", 0) >= 2 and strongest.get("frequency", 0) >= 2:
             strongest = {**strongest, "is_dominant": True, "severity": "high" if strongest.get("question_count", 0) >= 2 and strongest.get("frequency", 0) >= 3 else strongest.get("severity", "medium")}
@@ -965,19 +1908,46 @@ def detect_misconceptions(
             dominant_clusters = [strongest] + [cluster for cluster in clusters[1:] if cluster.get("is_dominant")]
 
     if not dominant_clusters:
+        content_signal = _derive_content_misconception(assessment, evaluations, [])
         primary_misconception = {
             "misconception": None,
             "description": "La classe non mostra un errore concettuale ricorrente con frequenza sufficiente.",
-            "students": [],
+            "students": [profile["student_name"] for profile in student_profiles if profile.get("student_name")],
             "questions": [],
             "severity": "low",
             "frequency": 0,
             "question_count": 0,
             "evidence_quotes": [],
-            "label": "Nessun errore concettuale dominante",
+            "label": "Nessuna misconcezione dominante",
             "importance_score": 0,
             "secondary": [],
+            "content_misconception_summary": None,
         }
+        if content_signal:
+            primary_misconception["content_misconception_summary"] = content_signal.get("content_misconception_summary")
+            primary_misconception["content_related_questions"] = content_signal.get("related_questions", [])
+        if clusters:
+            first_cluster = clusters[0]
+            primary_misconception["label"] = first_cluster.get("label", "Nessuna misconcezione dominante")
+            primary_misconception["description"] = first_cluster.get("description", "Errore ricorrente non classificato.")
+            primary_misconception["questions"] = first_cluster.get("questions", [])
+            primary_misconception["students"] = first_cluster.get("students", [])
+            primary_misconception["severity"] = first_cluster.get("severity", "medium")
+            primary_misconception["frequency"] = first_cluster.get("frequency", 0)
+            primary_misconception["question_count"] = first_cluster.get("question_count", 0)
+            primary_misconception["is_dominant"] = True
+            primary_misconception["priority"] = "MEDIA"
+            if first_cluster.get("frequency", 0) >= 3:
+                primary_misconception["priority"] = "ALTA"
+        if content_signal and not primary_misconception.get("questions"):
+            primary_misconception["questions"] = content_signal.get("related_questions", [])
+            primary_misconception["content_misconception_summary"] = content_signal.get("content_misconception_summary")
+        primary_misconception = _finalize_primary_misconception(
+            assessment,
+            evaluations,
+            student_profiles,
+            _promote_content_misconception(primary_misconception, content_signal),
+        )
         return clusters[:3], evidence_map, severity_estimates, primary_misconception, hidden_patterns
 
     for cluster in clusters:
@@ -985,6 +1955,7 @@ def detect_misconceptions(
         severity_estimates.append({"cluster_id": cluster["id"], "severity": cluster["severity"], "impact": "high" if cluster["severity"] == "high" else "medium"})
 
     primary = dominant_clusters[0]
+    content_signal = _derive_content_misconception(assessment, evaluations, primary.get("questions", []))
     secondary = dominant_clusters[1:3]
     primary_misconception = {
         "misconception": primary["misconception"],
@@ -999,6 +1970,12 @@ def detect_misconceptions(
         "importance_score": primary["importance_score"],
         "secondary": secondary,
     }
+    primary_misconception = _finalize_primary_misconception(
+        assessment,
+        evaluations,
+        student_profiles,
+        _promote_content_misconception(primary_misconception, content_signal),
+    )
     return clusters[:3], evidence_map, severity_estimates, primary_misconception, hidden_patterns
 
 
@@ -1115,7 +2092,7 @@ def cluster_students(assessment: dict[str, Any], student_profiles: list[dict[str
             {
                 "group_name": label,
                 "students": students,
-                "students_label": ", ".join(students) if students else "nessuno studente in questo gruppo",
+                "students_label": ", ".join(students) if students else "Classe intera",
                 "description": description,
                 "main_issue": main_issue,
                 "reasoning_type": key,
@@ -1130,7 +2107,10 @@ def plan_teacher_actions(
     misconception_clusters: list[dict[str, Any]],
     student_clusters: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    misconception_label = _clean_label(_taxonomy_label(primary_misconception.get("misconception")), "Nessun errore concettuale dominante")
+    misconception_label = _clean_label(
+        primary_misconception.get("label") or _taxonomy_label(primary_misconception.get("misconception")),
+        "Nessuna misconcezione dominante",
+    )
     misconception_students = sorted(
         {
             cluster_student
@@ -1150,96 +2130,107 @@ def plan_teacher_actions(
         }
     )
     misconception_questions = primary_misconception.get("questions", [])
+    content_summary = str(primary_misconception.get("content_misconception_summary") or "").strip()
+    if not content_summary:
+        content_summary = _clean_label(primary_misconception.get("label"), "Misconception di contenuto da chiarire")
+    if content_summary:
+        misconception_label = content_summary
+    content_related_questions = primary_misconception.get("content_related_questions") or misconception_questions
+    ready_example = str(primary_misconception.get("content_ready_example") or "").strip()
+    content_evidence_quotes = primary_misconception.get("content_evidence_quotes") or primary_misconception.get("evidence_quotes") or []
 
-    if primary_misconception.get("misconception") == "compare_absolute_numbers":
-        primary_action = {
-            "title": "Confronto visivo tra frazioni",
-            "why": f"Gli studenti confrontano i numeri assoluti invece del rapporto, quindi serve rendere visibile la quantità rappresentata da ogni frazione.",
-            "how": "Usare modelli ad area e linee dei numeri per mostrare che numeri diversi possono rappresentare la stessa quantità.",
-        }
-        secondary_actions = [
-            "Chiedere di normalizzare i denominatori prima del confronto.",
-            "Far verbalizzare in coppia perché il valore non coincide con il numero più grande sopra o sotto.",
-        ]
-    elif primary_misconception.get("misconception") == "weak_fraction_definition":
-        primary_action = {
-            "title": "Rafforzare il significato di frazione",
-            "why": "La definizione è debole, quindi gli studenti vedono la notazione ma non il significato di parte di un intero.",
-            "how": "Lavorare con modelli concreti, frazioni disegnate e frasi-stimolo che uniscano simbolo e significato.",
-        }
-        secondary_actions = [
-            "Chiedere di identificare numeratore, denominatore e intero in più rappresentazioni.",
-            "Verificare il passaggio dal disegno al simbolo e viceversa.",
-        ]
-    elif primary_misconception.get("misconception") == "cannot_visualize_fraction":
-        primary_action = {
-            "title": "Collegare simbolo e rappresentazione",
-            "why": "La difficoltà è nel trasformare la frazione in una figura o in una parte concreta.",
-            "how": "Partire da immagini, tabelle e manipolazione guidata prima del simbolo astratto.",
-        }
-        secondary_actions = [
-            "Far colorare, etichettare e descrivere la stessa frazione in più modi.",
-            "Usare il confronto tra rappresentazioni equivalenti.",
-        ]
-    else:
-        primary_action = {
-            "title": "Intervenire sull'errore concettuale principale",
-            "why": primary_misconception.get("description", "L'errore concettuale principale ostacola la comprensione complessiva."),
-            "how": "Usare esempi guidati, confronto esplicito e spiegazione metacognitiva.",
-        }
-        secondary_actions = [
-            "Riprendere l'errore con un esempio risolto insieme alla classe.",
-            "Chiedere agli studenti di spiegare il ragionamento con parole proprie.",
-        ]
+    target_students = sorted({*(primary_misconception.get("students") or [])})
+    error_type_key = _infer_universal_error_type(primary_misconception)
+    error_type_label = UNIVERSAL_ERROR_TYPES.get(error_type_key, UNIVERSAL_ERROR_TYPES["incomplete_reasoning"])
 
-    action_plan = [
-        {
-            "title": primary_action["title"],
-            "rationale": primary_action["why"],
-            "suggested_format": primary_action["how"],
-            "target_students": misconception_only_students or misconception_students,
-            "duration_minutes": 15,
-        },
-        {
-            "title": "Secondo intervento mirato",
-            "rationale": secondary_actions[0],
-            "suggested_format": "Discussione guidata e verifica immediata",
-            "target_students": misconception_only_students or misconception_students,
-            "duration_minutes": 10,
-        },
-    ]
+    if content_summary and error_type_key in {"incomplete_reasoning", "mechanical_application"}:
+        lower_summary = _normalize_text(content_summary)
+        if any(token in lower_summary for token in ["confond", "scambia", "opposto", "adiacente", "seno", "coseno", "numeratore", "denominatore"]):
+            error_type_key = "concept_confusion"
+            error_type_label = UNIVERSAL_ERROR_TYPES[error_type_key]
+        elif any(token in lower_summary for token in ["passaggio", "ordine", "algoritmo", "procedura", "rapporto sbagliato"]):
+            error_type_key = "procedural_error"
+            error_type_label = UNIVERSAL_ERROR_TYPES[error_type_key]
+
+    primary_action = _build_topic_grounded_intervention(
+        assessment,
+        error_type_key,
+        content_summary,
+        ready_example,
+        content_evidence_quotes,
+        content_related_questions,
+        target_students,
+        15,
+    )
+    primary_action["priority"] = primary_misconception.get("priority")
+    primary_action["se_non_intervieni"] = _consequence_if_not_intervened(content_summary, error_type_label)
+    primary_action["domani_in_classe"] = _domani_in_classe_line(content_summary, primary_action.get("varianti_misconception", []))
+    secondary_action = _build_short_follow_up(
+        assessment,
+        error_type_key,
+        content_summary,
+        ready_example,
+        content_evidence_quotes,
+        content_related_questions,
+        target_students,
+    )
+
+    action_plan = [primary_action, secondary_action]
     reteaching_strategy = {
-        "title": primary_action["title"],
-        "rationale": primary_action["why"],
-        "suggested_format": primary_action["how"],
-        "target_students": misconception_only_students or misconception_students,
-        "duration_minutes": 15,
+        **primary_action,
         "main_misconception": misconception_label,
+        "content_misconception_summary": content_summary,
         "related_questions": misconception_questions,
+        "error_type": error_type_label,
+        "priority": primary_misconception.get("priority"),
+        "perche_succede_questo_errore": primary_action.get("perche_succede_questo_errore"),
     }
     return action_plan, reteaching_strategy
 
 
-def generate_recovery_activity(assessment: dict[str, Any], clusters: list[dict[str, Any]], student_groups: list[dict[str, Any]]) -> dict[str, Any]:
-    target = clusters[0]["label"] if clusters else "Nessun errore concettuale dominante"
+def generate_recovery_activity(
+    assessment: dict[str, Any],
+    clusters: list[dict[str, Any]],
+    student_groups: list[dict[str, Any]],
+    primary_misconception: dict[str, Any],
+) -> dict[str, Any]:
+    content_summary = str(primary_misconception.get("content_misconception_summary") or "").strip()
+    target = content_summary or (clusters[0]["label"] if clusters else "Nessuna misconcezione dominante")
+    questions = assessment.get("questions", [])
+    prompt_questions = [f"Q{question.get('index')}: {question.get('text', '').strip()}" for question in questions[:3] if question.get("text")]
+    while len(prompt_questions) < 3:
+        prompt_questions.append("Item della verifica corrente")
+
     return {
-        "objective": f"Rafforzare il significato di frazione ed equivalenza partendo da: {target}.",
-        "instructions_for_teacher": "Consegna un modello visivo, guida una comparazione esplicita e chiedi una giustificazione breve prima della verifica finale.",
+        "objective": f"Consolidare la correzione della misconcezione: {target}.",
+        "instructions_for_teacher": "Riusa due item reali della verifica, guida il confronto tra risposta errata e corretta, poi chiudi con verifica rapida individuale.",
         "levels": [
             {
                 "label": "Supporto",
-                "focus": "Colora la parte richiesta e nomina numeratore e denominatore.",
-                "items": ["Disegna 1/2 su un rettangolo.", "Colora 2/5 di un cerchio.", "Indica quale parte è il denominatore."],
+                "focus": f"Rendere esplicito il criterio corretto legato a: {target}.",
+                "items": [
+                    f"Riprendi {prompt_questions[0]} e chiedi quale informazione e decisiva.",
+                    f"Confronta due risposte su {prompt_questions[1]}: individua quale passaggio genera l'errore.",
+                    "Fai riformulare la regola corretta in una frase breve.",
+                ],
             },
             {
                 "label": "Consolidamento",
-                "focus": "Trova frazioni equivalenti e spiega il perché.",
-                "items": ["Scrivi due frazioni equivalenti a 1/2.", "Completa: 2/4 = ___/8.", "Spiega perché 4/8 è uguale a 1/2."],
+                "focus": "Applicare la stessa correzione su un item analogo.",
+                "items": [
+                    f"Proponi una variante di {prompt_questions[1]} con dati diversi.",
+                    f"Chiedi di motivare la scelta della strategia su {prompt_questions[2]}.",
+                    "Verifica in coppia: il criterio e stato applicato senza contraddizioni?",
+                ],
             },
             {
                 "label": "Estensione",
-                "focus": "Confronta e giustifica il confronto tra frazioni diverse.",
-                "items": ["Confronta 3/4 e 2/3 con un denominatore comune.", "Spiega in una frase perché 3/4 è maggiore.", "Crea una tua coppia di frazioni equivalenti."],
+                "focus": "Trasferire il criterio in un contesto nuovo della stessa unita.",
+                "items": [
+                    "Costruisci un nuovo item breve mantenendo lo stesso nodo concettuale.",
+                    "Chiedi agli studenti di risolverlo e spiegare perche non commettono l'errore iniziale.",
+                    "Chiudi con auto-check: quale segnale ti avvisa che stai ricadendo nell'errore?",
+                ],
             },
         ],
         "target_misconception": target,
