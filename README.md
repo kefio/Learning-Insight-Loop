@@ -1,39 +1,39 @@
 # Learning Insight Loop
 
-Learning Insight Loop is a demo web app for reviewing student assessments and turning raw answers into teacher-facing actions.
+Learning Insight Loop è un prototipo web per la scuola italiana, pensato per analizzare verifiche studentesche e trasformare le risposte grezze in azioni didattiche per il docente.
 
-The repository contains:
+Il repository contiene:
 
-- A Django API that stores analysis runs, extracts assessment structure, and generates reports.
-- A Vite + React frontend that drives the upload, review, and insight workflow.
-- Sample fixtures and PDF inputs for demo use.
+- Una API Django che salva le analisi, estrae la struttura della verifica e genera report.
+- Un frontend Vite + React che gestisce caricamento, revisione e consultazione degli insight.
+- Fixture di esempio e PDF campione per il flusso dimostrativo.
 
-## What It Does
+## Cosa Fa
 
-1. Upload one or more student assessment PDFs.
-2. Extract the structure into a reviewable JSON draft.
-3. Confirm or edit the extracted assessment.
-4. Run the analysis pipeline.
-5. Inspect class-level understanding, misconception clusters, and suggested interventions.
-6. Export a markdown report.
+1. Carica uno o più PDF di verifiche studentesche.
+2. Estrae la struttura in una bozza JSON revisionabile.
+3. Conferma o modifica la verifica estratta.
+4. Avvia la pipeline di analisi.
+5. Mostra il livello di comprensione della classe, i cluster di misconcezioni e le azioni suggerite.
+6. Esporta un report in formato markdown.
 
-## Project Structure
+## Struttura Del Progetto
 
 - `backend/` Django project and API.
 - `frontend/` React app built with Vite.
-- `Prove Studenti/` sample assessment material used by the demo flow.
+- `Prove Studenti/` materiale di esempio usato nel flusso dimostrativo.
 
-## Requirements
+## Requisiti
 
 - Python 3.11+
 - Node.js 20+
 - `npm`
 
-## Setup
+## Configurazione
 
-### 1. Configure environment variables
+### 1. Configura le variabili d'ambiente
 
-Copy the example file and adjust values as needed:
+Copia il file di esempio e modifica i valori necessari:
 
 ```bash
 cp .env.example backend/.env
@@ -55,41 +55,41 @@ npm install
 npm run dev
 ```
 
-## Environment Variables
+## Variabili D'Ambiente
 
-The backend reads variables from `backend/.env`.
+Il backend legge le variabili da `backend/.env`.
 
-- `SECRET_KEY`: Django secret key used by the app.
-- `DEBUG`: `1` for local development, `0` for production-like setups.
-- `ALLOWED_HOSTS`: Comma-separated host list.
-- `FRONTEND_DEV_URL`: Frontend URL during local development.
-- `BACKEND_URL`: Backend URL used by the Vite dev proxy, if set.
-- `VITE_API_BASE`: Base path used by the frontend API client at build time.
-- `OPENAI_API_KEY`: Optional OpenAI API key used by the analysis pipeline.
-- `DEMO_FALLBACK_TO_FIXTURE`: Set to `1` to allow fixture-backed demo behavior.
+- `SECRET_KEY`: chiave segreta Django usata dall'app.
+- `DEBUG`: `1` per sviluppo locale, `0` per configurazioni più vicine alla produzione.
+- `ALLOWED_HOSTS`: lista di host separati da virgola.
+- `FRONTEND_DEV_URL`: URL del frontend in sviluppo locale.
+- `BACKEND_URL`: URL del backend usato dal proxy Vite, se impostato.
+- `VITE_API_BASE`: base path usato dal client API del frontend in fase di build.
+- `OPENAI_API_KEY`: chiave API OpenAI opzionale usata dalla pipeline di analisi.
+- `DEMO_FALLBACK_TO_FIXTURE`: impostare a `1` per abilitare il comportamento dimostrativo basato su fixture.
 
-## Demo Flow
+## Flusso Demo
 
-1. Upload a PDF assessment or use the sample fixture.
-2. Review the extracted structure.
-3. Start the analysis loop.
-4. Inspect the dashboard and export the markdown report.
+1. Carica un PDF di verifica oppure usa la fixture di esempio.
+2. Rivedi la struttura estratta.
+3. Avvia il ciclo di analisi.
+4. Consulta la dashboard ed esporta il report markdown.
 
-## Local Development Notes
+## Note Per Lo Sviluppo Locale
 
-- The frontend proxies `/api` and `/media` to the backend during development.
-- The backend uses SQLite by default.
-- `frontend/package-lock.json` is committed, so npm installs are reproducible.
+- Il frontend fa proxy di `/api` e `/media` verso il backend durante lo sviluppo.
+- Il backend usa SQLite come database predefinito.
+- `frontend/package-lock.json` è versionato, quindi le installazioni npm sono riproducibili.
 
-## Deployment Notes
+## Note Di Distribuzione
 
-This project is currently set up for local/demo use. For production, you should:
+Questo progetto è attualmente pensato per uso locale e dimostrativo. Per una distribuzione reale dovresti:
 
-- Replace the development secret key and host defaults.
-- Serve the frontend build from a proper static host or reverse proxy.
-- Use PostgreSQL or another production database.
-- Disable the demo fixture fallback unless you explicitly need it.
+- Sostituire la secret key di sviluppo e i valori predefiniti degli host.
+- Servire il frontend compilato tramite un host statico o un reverse proxy adeguato.
+- Usare PostgreSQL o un altro database adatto alla produzione.
+- Disattivare il fallback su fixture di demo, salvo necessità specifiche.
 
-## License
+## Licenza
 
 MIT. See [LICENSE](LICENSE).
