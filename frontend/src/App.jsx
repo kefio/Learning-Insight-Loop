@@ -14,24 +14,28 @@ const AGENTS = [
 
 const PROFILE_META = {
   strong: {
-    label: 'Comprensione solida',
+    label: 'Solida',
     reasoning: 'Coerente e accurato',
     color: 'var(--profile-green)',
+    bgColor: 'rgba(46, 156, 95, 0.12)',
   },
   superficial: {
-    label: 'Comprensione superficiale',
+    label: 'Superficiale',
     reasoning: 'Superficiale (senza spiegazione)',
     color: 'var(--profile-blue)',
+    bgColor: 'rgba(47, 114, 255, 0.12)',
   },
   confused: {
-    label: 'Comprensione incerta',
+    label: 'Incerta',
     reasoning: 'Frammentato / incerto',
     color: 'var(--profile-yellow)',
+    bgColor: 'rgba(216, 163, 38, 0.14)',
   },
   misconception: {
-    label: 'Errore concettuale',
+    label: 'Errore Concettuale',
     reasoning: 'Modello concettuale errato',
     color: 'var(--profile-red)',
+    bgColor: 'rgba(216, 77, 58, 0.12)',
   },
 }
 
@@ -137,6 +141,8 @@ export default function App() {
     learning_objective: 'Comprendere le frazioni equivalenti',
   })
   const [files, setFiles] = useState([])
+  const [studentFilter, setStudentFilter] = useState('all')
+  const [studentSort, setStudentSort] = useState('score')
 
   const trace = run?.trace || []
   const currentAgent = run?.current_agent || ''
@@ -205,12 +211,22 @@ export default function App() {
   const profileDistribution = useMemo(() => {
     const snapshot = run?.analysis?.class_snapshot || {}
     return [
-      { key: 'strong', label: 'Comprensione solida', value: snapshot.strong_understanding ?? 0, color: 'var(--profile-green)' },
-      { key: 'superficial', label: 'Comprensione superficiale', value: snapshot.superficial_understanding ?? 0, color: 'var(--profile-blue)' },
-      { key: 'confused', label: 'Comprensione incerta', value: snapshot.confused ?? 0, color: 'var(--profile-yellow)' },
-      { key: 'misconception', label: 'Errore concettuale', value: snapshot.misconception ?? 0, color: 'var(--profile-red)' },
+      { key: 'strong', label: 'Solida', value: snapshot.strong_understanding ?? 0, color: 'var(--profile-green)' },
+      { key: 'superficial', label: 'Superficiale', value: snapshot.superficial_understanding ?? 0, color: 'var(--profile-blue)' },
+      { key: 'confused', label: 'Incerta / Critica', value: (snapshot.confused ?? 0) + (snapshot.misconception ?? 0), color: 'var(--profile-red)' },
+      { key: 'misconception', label: 'Errore Concettuale', value: snapshot.misconception ?? 0, color: 'var(--profile-yellow)' },
     ]
   }, [run?.analysis?.class_snapshot])
+
+  const studentStats = useMemo(() => {
+    const snapshot = run?.analysis?.class_snapshot || {}
+    const total = run?.analysis?.student_understanding_scores?.length || 0
+    const strong = snapshot.strong_understanding ?? 0
+    const superficial = snapshot.superficial_understanding ?? 0
+    const confused = snapshot.confused ?? 0
+    const misconception = snapshot.misconception ?? 0
+    return { total, strong, superficial, confused, misconception }
+  }, [run?.analysis?.class_snapshot, run?.analysis?.student_understanding_scores])
 
   const primaryCoverage = totalStudents && primaryMisconception?.students?.length
     ? Math.round((primaryMisconception.students.length / totalStudents) * 100)
@@ -258,27 +274,33 @@ export default function App() {
 
   const studentRows = useMemo(() => {
     const source = run?.analysis?.student_understanding_scores || []
-    const rows = uniqueBy(source, (item) => item.student_name || item.name)
+    let rows = uniqueBy(source, (item) => item.student_name || item.name)
       .map((item) => {
         const profileKey = PROFILE_ORDER.includes(item.group) ? item.group : (PROFILE_ORDER.includes(item.reasoning_profile) ? item.reasoning_profile : 'confused')
         const meta = PROFILE_META[profileKey] || PROFILE_META.confused
         return {
+          id: item.student_id || item.id || 'N/D',
           name: item.student_name || item.name || 'Studente',
           profileKey,
           profileLabel: meta.label,
           reasoning: meta.reasoning,
-          score: item.understanding_score,
+          score: item.understanding_score ?? 0,
+          summary: item.summary || '',
         }
       })
-      .sort((a, b) => {
-        const aIdx = PROFILE_ORDER.indexOf(a.profileKey)
-        const bIdx = PROFILE_ORDER.indexOf(b.profileKey)
-        if (aIdx !== bIdx) return aIdx - bIdx
-        return a.name.localeCompare(b.name, 'it')
-      })
+
+    if (studentFilter !== 'all') {
+      rows = rows.filter(row => row.profileKey === studentFilter)
+    }
+
+    rows.sort((a, b) => {
+      if (studentSort === 'score') return b.score - a.score
+      if (studentSort === 'name') return a.name.localeCompare(b.name, 'it')
+      return 0
+    })
 
     return rows
-  }, [run?.analysis?.student_understanding_scores])
+  }, [run?.analysis?.student_understanding_scores, studentFilter, studentSort])
 
   const teacherActionPlan = useMemo(() => run?.analysis?.teacher_action_plan || [], [run?.analysis?.teacher_action_plan])
 
@@ -760,36 +782,172 @@ setActiveView('workflows')
                   </div>
                 </div>
 
-                <div className="student-table-wrap">
-                  <table className="student-table">
-                    <thead>
-                      <tr>
-                        <th>Studente</th>
-                        <th>Profilo</th>
-                        <th>Ragionamento</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {studentRows.length ? studentRows.map((row) => (
-                        <tr key={row.name}>
-                          <td>{row.name}</td>
-                          <td>
-                            <span className={`profile-badge ${row.profileKey}`}>{row.profileLabel}</span>
-                          </td>
-                          <td>{row.reasoning}</td>
-                        </tr>
-                      )) : (
+                <div className="stats-overview">
+                  <div className="stats-card">
+                    <div className="stats-card-content">
+                      <span className="stats-label">Totale Studenti</span>
+                      <strong className="stats-value">{studentStats.total}</strong>
+                    </div>
+                    <div className="stats-icon-wrap total">
+                      <span className="material-symbols-outlined">group</span>
+                    </div>
+                  </div>
+                  <div className="stats-card border-left-green">
+                    <div className="stats-card-content">
+                      <span className="stats-label">Solida</span>
+                      <strong className="stats-value">{Math.round((studentStats.strong / 100) * studentStats.total)}</strong>
+                    </div>
+                    <div className="stats-icon-wrap green">
+                      <span className="material-symbols-outlined">check_circle</span>
+                    </div>
+                  </div>
+                  <div className="stats-card border-left-blue">
+                    <div className="stats-card-content">
+                      <span className="stats-label">Superficiale</span>
+                      <strong className="stats-value">{Math.round((studentStats.superficial / 100) * studentStats.total)}</strong>
+                    </div>
+                    <div className="stats-icon-wrap blue">
+                      <span className="material-symbols-outlined">info</span>
+                    </div>
+                  </div>
+                  <div className="stats-card border-left-red">
+                    <div className="stats-card-content">
+                      <span className="stats-label">Incerta / Critica</span>
+                      <strong className="stats-value">{Math.round(((studentStats.confused + studentStats.misconception) / 100) * studentStats.total)}</strong>
+                    </div>
+                    <div className="stats-icon-wrap red">
+                      <span className="material-symbols-outlined">warning</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="student-table-container">
+                  <div className="table-controls">
+                    <div className="filter-buttons">
+                      <button
+                        className={`filter-btn ${studentFilter === 'all' ? 'active' : ''}`}
+                        onClick={() => setStudentFilter('all')}
+                      >
+                        Tutti
+                      </button>
+                      <button
+                        className={`filter-btn ${studentFilter === 'strong' ? 'active' : ''}`}
+                        onClick={() => setStudentFilter('strong')}
+                      >
+                        Solida
+                      </button>
+                      <button
+                        className={`filter-btn ${studentFilter === 'superficial' ? 'active' : ''}`}
+                        onClick={() => setStudentFilter('superficial')}
+                      >
+                        Superficiale
+                      </button>
+                      <button
+                        className={`filter-btn ${studentFilter === 'misconception' ? 'active' : ''}`}
+                        onClick={() => setStudentFilter('misconception')}
+                      >
+                        Errore Concettuale
+                      </button>
+                      <button
+                        className={`filter-btn ${studentFilter === 'confused' ? 'active' : ''}`}
+                        onClick={() => setStudentFilter('confused')}
+                      >
+                        Incerta
+                      </button>
+                    </div>
+                    <div className="sort-controls">
+                      <span className="sort-label">Ordina per:</span>
+                      <select
+                        className="sort-select"
+                        value={studentSort}
+                        onChange={(e) => setStudentSort(e.target.value)}
+                      >
+                        <option value="score">Punteggio (Alto-Basso)</option>
+                        <option value="name">Nome (A-Z)</option>
+                        <option value="profile">Profilo</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="student-table-wrap">
+                    <table className="student-table">
+                      <thead>
                         <tr>
-                          <td colSpan="3">
-                            <div className="empty-state table-empty">
-                              <span className="material-symbols-outlined">person_search</span>
-                              <p>Nessuno studente disponibile</p>
-                            </div>
-                          </td>
+                          <th>Studente</th>
+                          <th>Profilo Ragionamento</th>
+                          <th>Punteggio</th>
+                          <th>Punto Critico</th>
+                          <th className="text-right">Azioni</th>
                         </tr>
-                      )}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {studentRows.length ? studentRows.map((row) => (
+                          <tr key={row.id || row.name}>
+                            <td>
+                              <div className="student-cell">
+                                <div className="student-avatar">{row.name.split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase()}</div>
+                                <div>
+                                  <p className="student-name">{row.name}</p>
+                                  <p className="student-id">ID: {row.id}</p>
+                                </div>
+                              </div>
+                            </td>
+                            <td>
+                              <span
+                                className={`profile-badge ${row.profileKey}`}
+                                style={{
+                                  background: PROFILE_META[row.profileKey]?.bgColor,
+                                  color: PROFILE_META[row.profileKey]?.color,
+                                }}
+                              >
+                                {row.profileLabel}
+                              </span>
+                            </td>
+                            <td>
+                              <div className="score-cell">
+                                <span className="score-value">{row.score}/100</span>
+                                <div className="score-bar">
+                                  <div
+                                    className={`score-bar-fill ${row.profileKey}`}
+                                    style={{ width: `${row.score}%` }}
+                                  />
+                                </div>
+                              </div>
+                            </td>
+                            <td>
+                              <p className="critical-point" title={row.summary}>{row.summary || '-'}</p>
+                            </td>
+                            <td className="text-right">
+                              <button className="action-btn">
+                                <span className="material-symbols-outlined">open_in_new</span>
+                              </button>
+                            </td>
+                          </tr>
+                        )) : (
+                          <tr>
+                            <td colSpan="5">
+                              <div className="empty-state table-empty">
+                                <span className="material-symbols-outlined">person_search</span>
+                                <p>Nessuno studente disponibile</p>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="table-pagination">
+                    <p className="pagination-info">Mostrando {Math.min(studentRows.length, 5)} di {studentStats.total} studenti</p>
+                    <div className="pagination-controls">
+                      <button className="pagination-btn" disabled>
+                        <span className="material-symbols-outlined">chevron_left</span>
+                      </button>
+                      <button className="pagination-btn">
+                        <span className="material-symbols-outlined">chevron_right</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </article>
             </section>
