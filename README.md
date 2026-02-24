@@ -63,6 +63,8 @@ The backend reads variables from `backend/.env`.
 - `DEBUG`: `1` for local development, `0` for production-like setups.
 - `ALLOWED_HOSTS`: Comma-separated host list.
 - `FRONTEND_DEV_URL`: Frontend URL during local development.
+- `BACKEND_URL`: Backend URL used by the Vite dev proxy, if set.
+- `VITE_API_BASE`: Base path used by the frontend API client at build time.
 - `OPENAI_API_KEY`: Optional OpenAI API key used by the analysis pipeline.
 - `DEMO_FALLBACK_TO_FIXTURE`: Set to `1` to allow fixture-backed demo behavior.
 

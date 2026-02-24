@@ -3,12 +3,12 @@ import os
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+ENV_PATH = BASE_DIR / ".env"
 
 def _load_dotenv() -> None:
-    dotenv_path = BASE_DIR / ".env"
-    if not dotenv_path.exists():
+    if not ENV_PATH.exists():
         return
-    for raw_line in dotenv_path.read_text().splitlines():
+    for raw_line in ENV_PATH.read_text().splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -20,9 +20,22 @@ def _load_dotenv() -> None:
 
 _load_dotenv()
 
-SECRET_KEY = os.environ.get("SECRET_KEY", "dev-secret-key")
-DEBUG = os.environ.get("DEBUG", "1") == "1"
-ALLOWED_HOSTS = [host.strip() for host in os.environ.get("ALLOWED_HOSTS", "*").split(",")]
+DEBUG = os.environ.get("DEBUG", "0") == "1"
+
+
+def _required_env(name: str) -> str:
+    value = os.environ.get(name)
+    if value:
+        return value
+    if DEBUG:
+        return ""
+    raise RuntimeError(f"Missing required environment variable: {name}")
+
+
+SECRET_KEY = _required_env("SECRET_KEY")
+ALLOWED_HOSTS = [host.strip() for host in _required_env("ALLOWED_HOSTS").split(",") if host.strip()]
+if not ALLOWED_HOSTS and not DEBUG:
+    raise RuntimeError("Missing required environment variable: ALLOWED_HOSTS")
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -86,5 +99,6 @@ MEDIA_ROOT = BASE_DIR / "media"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 DEMO_FALLBACK_TO_FIXTURE = os.environ.get("DEMO_FALLBACK_TO_FIXTURE", "1") == "1"
-FRONTEND_DEV_URL = os.environ.get("FRONTEND_DEV_URL", "http://localhost:5173")
+FRONTEND_DEV_URL = os.environ.get("FRONTEND_DEV_URL", "")
+BACKEND_URL = os.environ.get("BACKEND_URL", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")

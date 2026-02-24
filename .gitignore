@@ -1,7 +1,10 @@
 .venv/
 .env
+*.env
 backend/.env
+backend/*.env
 frontend/.env
+frontend/*.env
 backend/db.sqlite3
 backend/media/
 backend/staticfiles/

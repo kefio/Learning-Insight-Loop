@@ -12,6 +12,12 @@ jobs:
     defaults:
       run:
         working-directory: backend
+    env:
+      DEBUG: '1'
+      SECRET_KEY: ci-secret-key
+      ALLOWED_HOSTS: localhost,127.0.0.1
+      OPENAI_API_KEY: ''
+      DEMO_FALLBACK_TO_FIXTURE: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,6 +35,8 @@ jobs:
     defaults:
       run:
         working-directory: frontend
+    env:
+      VITE_API_BASE: ''
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
