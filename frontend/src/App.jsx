@@ -623,7 +623,7 @@ setActiveView('workflows')
                       {action.priority ? <p className="playbook-objective">Priorità: {action.priority}</p> : null}
                       {action.error_type ? <p className="playbook-objective">Tipo di errore: {action.error_type}</p> : null}
                       {action.content_misconception_summary ? <p className="playbook-objective">Misconcezione di contenuto: {action.content_misconception_summary}</p> : null}
-                      {action.objective ? <p className="playbook-objective">{action.objective}</p> : null}
+                      {action.objective ? <p className="playbook-objective">Correggere la misconcezione: {action.objective.replace('Correggere la misconcezione: ', '')}</p> : null}
                       {action.perche_succede_questo_errore ? <p className="playbook-objective">Perché succede questo errore: {action.perche_succede_questo_errore}</p> : null}
                       {action.why_this_helps ? <p className="playbook-objective">Perché aiuta: {action.why_this_helps}</p> : null}
                       {action.ready_to_use_example ? <p className="playbook-objective">Esempio concreto: {action.ready_to_use_example}</p> : null}
